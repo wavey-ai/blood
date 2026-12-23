@@ -641,6 +641,50 @@ test "AesGcmKey.seal_into matches seal with zero heap allocations across key and
     }
 }
 
+test "AesGcmKey.open_into matches open with zero heap allocations and leaves out untouched on error" {
+    let key: Vec<u8> = gcmt_hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+    let nonce: [u8; 12] = [0xcau8, 0xfe, 0xba, 0xbe, 0xfa, 0xce, 0xdb, 0xad, 0xde, 0xca, 0xf8, 0x88]
+    let plain_lens: [u64; 14] = [0, 1, 15, 16, 17, 48, 49, 64, 65, 240, 256, 497, 1316, 1456]
+    let aad_lens: [u64; 7] = [0, 12, 16, 24, 32, 33, 48]
+    for klen in [16u64, 32] {
+        let ak = AesGcmKey.new(key.view_of()[0..klen])?
+        let rounds = ak.rounds.to_u64()
+        for plen in plain_lens {
+            let plain = gcmt_pattern(plen, 7)
+            let pv: [u8] = plain.view_of()
+            for alen in aad_lens {
+                let aad = gcmt_pattern(alen, 19)
+                let av: [u8] = aad.view_of()
+                let sealed: Vec<u8> = Vec.filled(plen + AEAD_TAG_LEN, 0u8)
+                ak.seal_into(nonce, av, pv, mut sealed)?
+                let got: Vec<u8> = Vec.filled(plen, 0x5au8)
+                let before = std.perf.heap_allocs()
+                ak.open_into(nonce, av, sealed.view_of(), mut got)?
+                assert std.perf.heap_allocs() == before
+                assert std.bytes.eq(got.view_of(), pv)
+                let sw_got: Vec<u8> = Vec.filled(plen, 0x6bu8)
+                gcm_open_into_sw(ak.rk, rounds, ak.ghash_h, nonce, av, sealed.view_of()[0..plen], sealed.view_of()[plen..plen + AEAD_TAG_LEN], mut sw_got)?
+                assert std.bytes.eq(sw_got.view_of(), pv)
+                // Tampered tag must fail BadTag and leave out completely untouched.
+                let bad_sealed = sealed.clone()
+                bad_sealed[plen + 15u64] = bad_sealed[plen + 15u64] ^ 1u8
+                let sentinel: Vec<u8> = Vec.filled(plen, 0xa5u8)
+                let bad_ok = try { ak.open_into(nonce, av, bad_sealed.view_of(), mut sentinel)?; false } catch { AeadError.BadTag => true, _ => false }
+                assert bad_ok
+                for j in 0..plen { assert sentinel[j] == 0xa5u8 }
+            }
+        }
+        // Wiped key must fail closed with BadTag and leave out untouched.
+        let s16: Vec<u8> = Vec.filled(32, 0u8)
+        ak.seal_into(nonce, b"aad", b"0123456789abcdef", mut s16)?
+        ak.wipe()
+        let out16: [u8; 16] = [0x77u8; 16]
+        let wiped_bad = try { ak.open_into(nonce, b"aad", s16.view_of(), mut out16)?; false } catch { AeadError.BadTag => true, _ => false }
+        assert wiped_bad
+        for j in 0..16 { assert out16[j] == 0x77u8 }
+    }
+}
+
 /// SP 800-38D algorithm 1 tag `GHASH_H(aad, cipher) ^ j0`.
 priv fn gcmt_ref_tag(h: GcmtBlock, j0: [u8; 16], aad: [u8], cipher: [u8]) -> [u8; 16] {
     let y = gcmt_ghash_feed(GcmtBlock { hi: 0, lo: 0 }, h, aad)

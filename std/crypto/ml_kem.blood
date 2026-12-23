@@ -1,0 +1,609 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// NIST FIPS 203 ML-KEM-768 post-quantum key encapsulation mechanism (`k = 3`, `q = 3329`,
+/// `eta1 = 2`, `eta2 = 2`, `du = 10`, `dv = 4`).
+///
+/// Pure Blood, zero heap allocations, zero `std.Unsafe`. Implements the final FIPS 203
+/// specification (`K-PKE.KeyGen` domain-separated with `k = 3`, encapsulation key modulus
+/// validation, constant-time Barrett `Compress_d` without hardware division, constant-time
+/// Montgomery NTT/InvNTT, and constant-time implicit rejection on decapsulation mismatch).
+/// All secret seeds, polynomials, and intermediate shared secrets are wiped in place via
+/// `std.mem.volatile_zero` before return.
+///
+/// Tests: `ml_kem_tests.blood` (verified byte-for-byte against NIST FIPS 203 / `fips203` KATs).
+namespace std.crypto;
+
+/// ML-KEM-768 encapsulation (public) key length in bytes (`384 * 3 + 32 = 1184`).
+pub const MLKEM768_EK_LEN: u64 = 1184u64
+
+/// ML-KEM-768 decapsulation (secret) key length in bytes (`384 * 3 + 1184 + 32 + 32 = 2400`).
+pub const MLKEM768_DK_LEN: u64 = 2400u64
+
+/// ML-KEM-768 ciphertext length in bytes (`32 * (10 * 3 + 4) = 1088`).
+pub const MLKEM768_CT_LEN: u64 = 1088u64
+
+/// ML-KEM-768 shared secret length in bytes.
+pub const MLKEM768_SS_LEN: u64 = 32u64
+
+/// ML-KEM-768 error variants returned on invalid public/secret key or ciphertext inputs.
+@derive(std.Eq, std.Show, Copy)
+pub enum MlKemError {
+    /// Encapsulation key length is not `1184` or a 12-bit coefficient is `>= 3329` (FIPS 203 §7.2).
+    InvalidEncapsulationKey,
+    /// Decapsulation key length is not `2400` or its embedded `H(ek)` hash check failed (FIPS 203 §7.3).
+    InvalidDecapsulationKey,
+    /// Ciphertext length is not `1088`.
+    InvalidCiphertext,
+}
+
+priv const MLKEM_Q: i32 = 3329i32
+priv const MLKEM_Q_U16: u16 = 3329u16
+priv const MLKEM_QINV: i16 = -3327i16
+priv const MLKEM_R2_MOD_Q: i32 = 1353i32
+priv const MLKEM_F_INV: i32 = 1441i32 // 128^-1 * R^2 mod 3329
+priv const MLKEM_COMPRESS_M: u64 = 10_321_340u64 // floor(2^35 / 3329) + 1
+
+/// Centered Montgomery-domain twiddle factors `17^{BitRev_7(i)} * 2^16 mod 3329`.
+priv const MLKEM_ZETAS: [i16; 128] = [
+    -1044i16, -758i16, -359i16, -1517i16, 1493i16, 1422i16, 287i16, 202i16, -171i16, 622i16, 1577i16, 182i16, 962i16, -1202i16, -1474i16, 1468i16,
+    573i16, -1325i16, 264i16, 383i16, -829i16, 1458i16, -1602i16, -130i16, -681i16, 1017i16, 732i16, 608i16, -1542i16, 411i16, -205i16, -1571i16,
+    1223i16, 652i16, -552i16, 1015i16, -1293i16, 1491i16, -282i16, -1544i16, 516i16, -8i16, -320i16, -666i16, -1618i16, -1162i16, 126i16, 1469i16,
+    -853i16, -90i16, -271i16, 830i16, 107i16, -1421i16, -247i16, -951i16, -398i16, 961i16, -1508i16, -725i16, 448i16, -1065i16, 677i16, -1275i16,
+    -1103i16, 430i16, 555i16, 843i16, -1251i16, 871i16, 1550i16, 105i16, 422i16, 587i16, 177i16, -235i16, -291i16, -460i16, 1574i16, 1653i16,
+    -246i16, 778i16, 1159i16, -147i16, -777i16, 1483i16, -602i16, 1119i16, -1590i16, 644i16, -872i16, 349i16, 418i16, 329i16, -156i16, -75i16,
+    817i16, 1097i16, 603i16, 610i16, 1322i16, -1285i16, -1465i16, 384i16, -1215i16, -136i16, 1218i16, -1335i16, -874i16, 220i16, -1187i16, -1659i16,
+    -1185i16, -1530i16, -1278i16, 794i16, -1510i16, -854i16, -870i16, 478i16, -108i16, -308i16, 996i16, 991i16, 958i16, -1460i16, 1522i16, 1628i16,
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn mlkem_mont_reduce(a: i32) -> i16 {
+    let t: i16 = a.to_i16() * MLKEM_QINV
+    ((a - t.to_i32() * MLKEM_Q) >> 16i32).to_i16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mlkem_barrett_reduce(a: i16) -> i16 {
+    let t: i32 = (20159i32 * a.to_i32() + 33_554_432i32) >> 26i32
+    (a.to_i32() - t * MLKEM_Q).to_i16()
+}
+
+/// Maps any signed `i16` into canonical `[0, 3328]` in constant time.
+@inline(always)
+@overflow(wrap)
+priv fn mlkem_to_canonical(a: i16) -> u16 {
+    let r: i16 = mlkem_barrett_reduce(a)
+    let c: i16 = r + ((r >> 15i16) & 3329i16)
+    c.to_u16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mlkem_compress(x: u16, d: u64, mask: u64) -> u16 {
+    (((((x.to_u64() << d) + 1664u64) * MLKEM_COMPRESS_M) >> 35u64) & mask).to_u16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mlkem_decompress(y: u16, d: u64) -> i16 {
+    (((y.to_u64() * 3329u64) + (1u64 << (d - 1u64))) >> d).to_i16()
+}
+
+/// Forward Cooley-Tukey NTT in place (FIPS 203 Algorithm 9).
+@overflow(wrap)
+priv fn mlkem_ntt(mut r: [i16; 256]) {
+    let k: u64 = 1u64
+    let len: u64 = 128u64
+    while len >= 2u64 {
+        let start: u64 = 0u64
+        while start < 256u64 {
+            let zeta: i32 = MLKEM_ZETAS[k].to_i32()
+            k += 1u64
+            let j: u64 = start
+            let end: u64 = start + len
+            while j < end {
+                let t: i16 = mlkem_mont_reduce(zeta * r[j + len].to_i32())
+                let rj: i16 = r[j]
+                r[j + len] = rj - t
+                r[j] = rj + t
+                j += 1u64
+            }
+            start += len << 1u64
+        }
+        len = len >> 1u64
+    }
+    for i in 0u64..256u64 {
+        r[i] = mlkem_barrett_reduce(r[i])
+    }
+}
+
+/// Inverse Gentleman-Sande NTT in place (FIPS 203 Algorithm 10), fused with Montgomery
+/// factor `F = 128^-1 * R^2 mod q = 1441` so inputs produced by `basemul` (scaled by `R^-1`)
+/// return directly in standard domain mod `q`.
+@overflow(wrap)
+priv fn mlkem_invntt_tomont(mut r: [i16; 256]) {
+    let k: u64 = 127u64
+    let len: u64 = 2u64
+    while len <= 128u64 {
+        let start: u64 = 0u64
+        while start < 256u64 {
+            let zeta: i32 = MLKEM_ZETAS[k].to_i32()
+            k -= 1u64
+            let j: u64 = start
+            let end: u64 = start + len
+            while j < end {
+                let t: i16 = r[j]
+                let b: i16 = r[j + len]
+                r[j] = mlkem_barrett_reduce(t + b)
+                r[j + len] = mlkem_mont_reduce(zeta * (b - t).to_i32())
+                j += 1u64
+            }
+            start += len << 1u64
+        }
+        len = len << 1u64
+    }
+    for j in 0u64..256u64 {
+        r[j] = mlkem_mont_reduce(r[j].to_i32() * MLKEM_F_INV)
+    }
+}
+
+/// Accumulates `a * b * R^-1` in NTT domain into `acc` (`acc += a o b`).
+@overflow(wrap)
+priv fn mlkem_basemul_acc(mut acc: [i16; 256], a: [i16; 256], b: [i16; 256]) {
+    for i in 0u64..64u64 {
+        let z: i32 = MLKEM_ZETAS[64u64 + i].to_i32()
+        let i0: u64 = i << 2u64
+        let a0: i32 = a[i0].to_i32(); let a1: i32 = a[i0 + 1u64].to_i32()
+        let b0: i32 = b[i0].to_i32(); let b1: i32 = b[i0 + 1u64].to_i32()
+        let r0: i16 = mlkem_mont_reduce(mlkem_mont_reduce(a1 * b1).to_i32() * z) + mlkem_mont_reduce(a0 * b0)
+        let r1: i16 = mlkem_mont_reduce(a0 * b1) + mlkem_mont_reduce(a1 * b0)
+        acc[i0] = acc[i0] + r0
+        acc[i0 + 1u64] = acc[i0 + 1u64] + r1
+
+        let a2: i32 = a[i0 + 2u64].to_i32(); let a3: i32 = a[i0 + 3u64].to_i32()
+        let b2: i32 = b[i0 + 2u64].to_i32(); let b3: i32 = b[i0 + 3u64].to_i32()
+        let r2: i16 = mlkem_mont_reduce(mlkem_mont_reduce(a3 * b3).to_i32() * (0i32 - z)) + mlkem_mont_reduce(a2 * b2)
+        let r3: i16 = mlkem_mont_reduce(a2 * b3) + mlkem_mont_reduce(a3 * b2)
+        acc[i0 + 2u64] = acc[i0 + 2u64] + r2
+        acc[i0 + 3u64] = acc[i0 + 3u64] + r3
+    }
+}
+
+@overflow(wrap)
+priv fn mlkem_poly_reduce(mut r: [i16; 256]) {
+    for i in 0u64..256u64 {
+        r[i] = mlkem_barrett_reduce(r[i])
+    }
+}
+
+@overflow(wrap)
+priv fn mlkem_poly_tomont(mut r: [i16; 256]) {
+    for i in 0u64..256u64 {
+        r[i] = mlkem_mont_reduce(r[i].to_i32() * MLKEM_R2_MOD_Q)
+    }
+}
+
+@overflow(wrap)
+priv fn mlkem_poly_add(mut r: [i16; 256], a: [i16; 256]) {
+    for i in 0u64..256u64 {
+        r[i] = mlkem_barrett_reduce(r[i] + a[i])
+    }
+}
+
+@overflow(wrap)
+priv fn mlkem_poly_sub(mut r: [i16; 256], a: [i16; 256]) {
+    for i in 0u64..256u64 {
+        r[i] = mlkem_barrett_reduce(r[i] - a[i])
+    }
+}
+
+/// FIPS 203 Algorithm 7: `SampleNTT(rho || x || y)` into `out`.
+@overflow(wrap)
+priv fn mlkem_sample_ntt(rho: [u8], x: u8, y: u8, mut out: [i16; 256]) requires rho.len == 32u64 {
+    let xof = Shake128.new()
+    defer xof.wipe()
+    let ext: [u8; 34] = [0u8; 34]
+    let _ = std.slice.copy_bytes(mut ext[0u64..32u64], rho)
+    ext[32u64] = x
+    ext[33u64] = y
+    xof.update(ext)
+    let buf: [u8; 168] = [0u8; 168]
+    let ctr: u64 = 0u64
+    while ctr < 256u64 {
+        xof.squeeze(mut buf)
+        let pos: u64 = 0u64
+        while pos + 3u64 <= 168u64 && ctr < 256u64 {
+            let b0: u16 = buf[pos].to_u16()
+            let b1: u16 = buf[pos + 1u64].to_u16()
+            let b2: u16 = buf[pos + 2u64].to_u16()
+            let d1: u16 = b0 | ((b1 & 0x0fu16) << 8u16)
+            let d2: u16 = (b1 >> 4u16) | (b2 << 4u16)
+            if d1 < MLKEM_Q_U16 {
+                out[ctr] = d1.to_i16()
+                ctr += 1u64
+            }
+            if d2 < MLKEM_Q_U16 && ctr < 256u64 {
+                out[ctr] = d2.to_i16()
+                ctr += 1u64
+            }
+            pos += 3u64
+        }
+    }
+}
+
+/// FIPS 203 Algorithm 8: `SamplePolyCBD_2(PRF_2(sigma, nonce))` (`eta = 2`, 128 PRF bytes).
+@overflow(wrap)
+priv fn mlkem_sample_cbd2(sigma: [u8], nonce: u8, mut out: [i16; 256]) requires sigma.len == 32u64 {
+    let seed: [u8; 33] = [0u8; 33]
+    defer std.mem.volatile_zero(mut seed)
+    let _ = std.slice.copy_bytes(mut seed[0u64..32u64], sigma)
+    seed[32u64] = nonce
+    let buf: [u8; 128] = [0u8; 128]
+    defer std.mem.volatile_zero(mut buf)
+    shake256_into(seed, mut buf)
+    for i in 0u64..32u64 {
+        let t: u32 = std.bytes.load_u32_le(buf, i << 2u64)
+        let d: u32 = (t & 0x5555_5555u32) + ((t >> 1u32) & 0x5555_5555u32)
+        for j in 0u64..8u64 {
+            let sh: u32 = (j << 2u64).to_u32()
+            let a: i16 = ((d >> sh) & 3u32).to_i16()
+            let b: i16 = ((d >> (sh + 2u32)) & 3u32).to_i16()
+            out[(i << 3u64) + j] = a - b
+        }
+    }
+}
+
+/// FIPS 203 `ByteEncode_12`: 256 canonical coeffs -> 384 bytes.
+@overflow(wrap)
+priv fn mlkem_poly_tobytes(a: [i16; 256], mut out: [u8]) requires out.len == 384u64 {
+    for i in 0u64..128u64 {
+        let t0: u16 = mlkem_to_canonical(a[i << 1u64])
+        let t1: u16 = mlkem_to_canonical(a[(i << 1u64) + 1u64])
+        let o: u64 = i * 3u64
+        out[o] = (t0 & 255u16).to_u8()
+        out[o + 1u64] = ((t0 >> 8u16) | ((t1 & 15u16) << 4u16)).to_u8()
+        out[o + 2u64] = (t1 >> 4u16).to_u8()
+    }
+}
+
+/// FIPS 203 `ByteDecode_12` with strict modulus check (`< 3329` for every coefficient).
+@overflow(wrap)
+priv fn mlkem_poly_frombytes_checked(src: [u8], mut out: [i16; 256]) -> bool requires src.len == 384u64 {
+    let ok: bool = true
+    for i in 0u64..128u64 {
+        let o: u64 = i * 3u64
+        let b0: u16 = src[o].to_u16()
+        let b1: u16 = src[o + 1u64].to_u16()
+        let b2: u16 = src[o + 2u64].to_u16()
+        let t0: u16 = b0 | ((b1 & 0x0fu16) << 8u16)
+        let t1: u16 = (b1 >> 4u16) | (b2 << 4u16)
+        if t0 >= MLKEM_Q_U16 || t1 >= MLKEM_Q_U16 { ok = false }
+        out[i << 1u64] = t0.to_i16()
+        out[(i << 1u64) + 1u64] = t1.to_i16()
+    }
+    ok
+}
+
+/// FIPS 203 `ByteEncode_10(Compress_10(a))`: 256 coeffs -> 320 bytes.
+@overflow(wrap)
+priv fn mlkem_poly_compress10(a: [i16; 256], mut out: [u8]) requires out.len == 320u64 {
+    for i in 0u64..64u64 {
+        let b: u64 = i << 2u64
+        let t0: u16 = mlkem_compress(mlkem_to_canonical(a[b]), 10u64, 0x3ffu64)
+        let t1: u16 = mlkem_compress(mlkem_to_canonical(a[b + 1u64]), 10u64, 0x3ffu64)
+        let t2: u16 = mlkem_compress(mlkem_to_canonical(a[b + 2u64]), 10u64, 0x3ffu64)
+        let t3: u16 = mlkem_compress(mlkem_to_canonical(a[b + 3u64]), 10u64, 0x3ffu64)
+        let o: u64 = i * 5u64
+        out[o] = (t0 & 255u16).to_u8()
+        out[o + 1u64] = ((t0 >> 8u16) | ((t1 & 63u16) << 2u16)).to_u8()
+        out[o + 2u64] = ((t1 >> 6u16) | ((t2 & 15u16) << 4u16)).to_u8()
+        out[o + 3u64] = ((t2 >> 4u16) | ((t3 & 3u16) << 6u16)).to_u8()
+        out[o + 4u64] = (t3 >> 2u16).to_u8()
+    }
+}
+
+/// FIPS 203 `Decompress_10(ByteDecode_10(src))`: 320 bytes -> 256 coeffs.
+@overflow(wrap)
+priv fn mlkem_poly_decompress10(src: [u8], mut out: [i16; 256]) requires src.len == 320u64 {
+    for i in 0u64..64u64 {
+        let o: u64 = i * 5u64
+        let b0: u16 = src[o].to_u16()
+        let b1: u16 = src[o + 1u64].to_u16()
+        let b2: u16 = src[o + 2u64].to_u16()
+        let b3: u16 = src[o + 3u64].to_u16()
+        let b4: u16 = src[o + 4u64].to_u16()
+        let t0: u16 = b0 | ((b1 & 3u16) << 8u16)
+        let t1: u16 = (b1 >> 2u16) | ((b2 & 15u16) << 6u16)
+        let t2: u16 = (b2 >> 4u16) | ((b3 & 63u16) << 4u16)
+        let t3: u16 = (b3 >> 6u16) | (b4 << 2u16)
+        let b: u64 = i << 2u64
+        out[b] = mlkem_decompress(t0, 10u64)
+        out[b + 1u64] = mlkem_decompress(t1, 10u64)
+        out[b + 2u64] = mlkem_decompress(t2, 10u64)
+        out[b + 3u64] = mlkem_decompress(t3, 10u64)
+    }
+}
+
+/// FIPS 203 `ByteEncode_4(Compress_4(a))`: 256 coeffs -> 128 bytes.
+@overflow(wrap)
+priv fn mlkem_poly_compress4(a: [i16; 256], mut out: [u8]) requires out.len == 128u64 {
+    for i in 0u64..128u64 {
+        let t0: u16 = mlkem_compress(mlkem_to_canonical(a[i << 1u64]), 4u64, 0x0fu64)
+        let t1: u16 = mlkem_compress(mlkem_to_canonical(a[(i << 1u64) + 1u64]), 4u64, 0x0fu64)
+        out[i] = (t0 | (t1 << 4u16)).to_u8()
+    }
+}
+
+/// FIPS 203 `Decompress_4(ByteDecode_4(src))`: 128 bytes -> 256 coeffs.
+@overflow(wrap)
+priv fn mlkem_poly_decompress4(src: [u8], mut out: [i16; 256]) requires src.len == 128u64 {
+    for i in 0u64..128u64 {
+        let v: u16 = src[i].to_u16()
+        out[i << 1u64] = mlkem_decompress(v & 0x0fu16, 4u64)
+        out[(i << 1u64) + 1u64] = mlkem_decompress(v >> 4u16, 4u64)
+    }
+}
+
+/// FIPS 203 `Decompress_1(ByteDecode_1(msg))`: 32 bytes -> 256 coeffs (`0` or `1665`).
+@overflow(wrap)
+priv fn mlkem_poly_frommsg(msg: [u8; 32], mut out: [i16; 256]) {
+    for i in 0u64..32u64 {
+        let b: u8 = msg[i]
+        for j in 0u64..8u64 {
+            let bit: i16 = ((b >> j.to_u8()) & 1u8).to_i16()
+            out[(i << 3u64) + j] = (0i16 - bit) & 1665i16
+        }
+    }
+}
+
+/// FIPS 203 `ByteEncode_1(Compress_1(a))`: 256 coeffs -> 32 bytes.
+@overflow(wrap)
+priv fn mlkem_poly_tomsg(a: [i16; 256], mut out: [u8; 32]) {
+    for i in 0u64..32u64 {
+        let acc: u8 = 0u8
+        for j in 0u64..8u64 {
+            let bit: u16 = mlkem_compress(mlkem_to_canonical(a[(i << 3u64) + j]), 1u64, 1u64)
+            acc = acc | ((bit & 1u16).to_u8() << j.to_u8())
+        }
+        out[i] = acc
+    }
+}
+
+/// FIPS 203 Algorithm 13 (`K-PKE.KeyGen`) for `k = 3`: fills `ek_pke` (1184 B) and `dk_pke` (1152 B).
+@overflow(wrap)
+priv fn mlkem768_kpke_keygen(d: [u8; 32], mut ek_pke: [u8], mut dk_pke: [u8])
+    requires ek_pke.len == MLKEM768_EK_LEN && dk_pke.len == 1152u64 {
+    let dk_in: [u8; 33] = [0u8; 33]
+    defer std.mem.volatile_zero(mut dk_in)
+    let _ = std.slice.copy_bytes(mut dk_in[0u64..32u64], d)
+    dk_in[32u64] = 3u8 // FIPS 203 final domain separator k = 3
+    let g_out: [u8; 64] = sha3_512(dk_in)
+    defer std.mem.volatile_zero(mut g_out)
+    let rho: [u8] = g_out[0u64..32u64]
+    let sigma: [u8] = g_out[32u64..64u64]
+
+    let s0: [i16; 256] = [0i16; 256]; let s1: [i16; 256] = [0i16; 256]; let s2: [i16; 256] = [0i16; 256]
+    defer { std.mem.volatile_zero_slice(mut s0); std.mem.volatile_zero_slice(mut s1); std.mem.volatile_zero_slice(mut s2) }
+    mlkem_sample_cbd2(sigma, 0u8, mut s0); mlkem_ntt(mut s0)
+    mlkem_sample_cbd2(sigma, 1u8, mut s1); mlkem_ntt(mut s1)
+    mlkem_sample_cbd2(sigma, 2u8, mut s2); mlkem_ntt(mut s2)
+
+    mlkem_poly_tobytes(s0, mut dk_pke[0u64..384u64])
+    mlkem_poly_tobytes(s1, mut dk_pke[384u64..768u64])
+    mlkem_poly_tobytes(s2, mut dk_pke[768u64..1152u64])
+
+    let a_ij: [i16; 256] = [0i16; 256]
+    let e_i: [i16; 256] = [0i16; 256]
+    let t_i: [i16; 256] = [0i16; 256]
+    defer { std.mem.volatile_zero_slice(mut e_i); std.mem.volatile_zero_slice(mut t_i) }
+
+    for i in 0u64..3u64 {
+        for q in 0u64..256u64 { t_i[q] = 0i16 }
+        mlkem_sample_ntt(rho, 0u8, i.to_u8(), mut a_ij); mlkem_basemul_acc(mut t_i, a_ij, s0)
+        mlkem_sample_ntt(rho, 1u8, i.to_u8(), mut a_ij); mlkem_basemul_acc(mut t_i, a_ij, s1)
+        mlkem_sample_ntt(rho, 2u8, i.to_u8(), mut a_ij); mlkem_basemul_acc(mut t_i, a_ij, s2)
+        mlkem_poly_reduce(mut t_i)
+        mlkem_poly_tomont(mut t_i)
+        mlkem_sample_cbd2(sigma, (3u64 + i).to_u8(), mut e_i)
+        mlkem_ntt(mut e_i)
+        mlkem_poly_add(mut t_i, e_i)
+        mlkem_poly_tobytes(t_i, mut ek_pke[i * 384u64..(i + 1u64) * 384u64])
+    }
+    let _ = std.slice.copy_bytes(mut ek_pke[1152u64..1184u64], rho)
+}
+
+/// FIPS 203 Algorithm 14 (`K-PKE.Encrypt`) for `k = 3`: assumes `ek_pke` has already passed modulus validation.
+@overflow(wrap)
+priv fn mlkem768_kpke_encrypt_decoded(
+    t0: [i16; 256],
+    t1: [i16; 256],
+    t2: [i16; 256],
+    rho: [u8],
+    m: [u8; 32],
+    r: [u8; 32],
+    mut ct: [u8],
+) requires rho.len == 32u64 && ct.len == MLKEM768_CT_LEN {
+    let y0: [i16; 256] = [0i16; 256]; let y1: [i16; 256] = [0i16; 256]; let y2: [i16; 256] = [0i16; 256]
+    defer { std.mem.volatile_zero_slice(mut y0); std.mem.volatile_zero_slice(mut y1); std.mem.volatile_zero_slice(mut y2) }
+    mlkem_sample_cbd2(r, 0u8, mut y0); mlkem_ntt(mut y0)
+    mlkem_sample_cbd2(r, 1u8, mut y1); mlkem_ntt(mut y1)
+    mlkem_sample_cbd2(r, 2u8, mut y2); mlkem_ntt(mut y2)
+
+    let a_ji: [i16; 256] = [0i16; 256]
+    let e_i: [i16; 256] = [0i16; 256]
+    let u_i: [i16; 256] = [0i16; 256]
+    defer { std.mem.volatile_zero_slice(mut e_i); std.mem.volatile_zero_slice(mut u_i) }
+
+    // u = InvNTT(A_hat^T * y_hat) + e1
+    for i in 0u64..3u64 {
+        for q in 0u64..256u64 { u_i[q] = 0i16 }
+        mlkem_sample_ntt(rho, i.to_u8(), 0u8, mut a_ji); mlkem_basemul_acc(mut u_i, a_ji, y0)
+        mlkem_sample_ntt(rho, i.to_u8(), 1u8, mut a_ji); mlkem_basemul_acc(mut u_i, a_ji, y1)
+        mlkem_sample_ntt(rho, i.to_u8(), 2u8, mut a_ji); mlkem_basemul_acc(mut u_i, a_ji, y2)
+        mlkem_poly_reduce(mut u_i)
+        mlkem_invntt_tomont(mut u_i)
+        mlkem_sample_cbd2(r, (3u64 + i).to_u8(), mut e_i)
+        mlkem_poly_add(mut u_i, e_i)
+        mlkem_poly_compress10(u_i, mut ct[i * 320u64..(i + 1u64) * 320u64])
+    }
+
+    // v = InvNTT(t_hat^T * y_hat) + e2 + Decompress_1(m)
+    let v: [i16; 256] = [0i16; 256]
+    let mu: [i16; 256] = [0i16; 256]
+    defer { std.mem.volatile_zero_slice(mut v); std.mem.volatile_zero_slice(mut mu) }
+    mlkem_basemul_acc(mut v, t0, y0)
+    mlkem_basemul_acc(mut v, t1, y1)
+    mlkem_basemul_acc(mut v, t2, y2)
+    mlkem_poly_reduce(mut v)
+    mlkem_invntt_tomont(mut v)
+    mlkem_sample_cbd2(r, 6u8, mut e_i)
+    mlkem_poly_frommsg(m, mut mu)
+    mlkem_poly_add(mut v, e_i)
+    mlkem_poly_add(mut v, mu)
+    mlkem_poly_compress4(v, mut ct[960u64..1088u64])
+}
+
+/// FIPS 203 Algorithm 15 (`K-PKE.Decrypt`) for `k = 3`.
+@overflow(wrap)
+priv fn mlkem768_kpke_decrypt(dk_pke: [u8], ct: [u8], mut out_m: [u8; 32])
+    requires dk_pke.len == 1152u64 && ct.len == MLKEM768_CT_LEN {
+    let s: [i16; 256] = [0i16; 256]
+    let u: [i16; 256] = [0i16; 256]
+    let acc: [i16; 256] = [0i16; 256]
+    let v: [i16; 256] = [0i16; 256]
+    defer {
+        std.mem.volatile_zero_slice(mut s)
+        std.mem.volatile_zero_slice(mut u)
+        std.mem.volatile_zero_slice(mut acc)
+        std.mem.volatile_zero_slice(mut v)
+    }
+    for i in 0u64..3u64 {
+        let _ = mlkem_poly_frombytes_checked(dk_pke[i * 384u64..(i + 1u64) * 384u64], mut s)
+        mlkem_poly_decompress10(ct[i * 320u64..(i + 1u64) * 320u64], mut u)
+        mlkem_ntt(mut u)
+        mlkem_basemul_acc(mut acc, s, u)
+    }
+    mlkem_poly_reduce(mut acc)
+    mlkem_invntt_tomont(mut acc)
+    mlkem_poly_decompress4(ct[960u64..1088u64], mut v)
+    mlkem_poly_sub(mut v, acc)
+    mlkem_poly_tomsg(v, mut out_m)
+}
+
+/// Deterministic FIPS 203 `ML-KEM.KeyGen_internal(d, z)` for ML-KEM-768.
+/// Writes the `1184`-byte encapsulation key into `ek_out` and `2400`-byte decapsulation key into `dk_out`.
+pub fn mlkem768_keygen_from_seed_into(
+    d: [u8; 32],
+    z: [u8; 32],
+    mut ek_out: [u8],
+    mut dk_out: [u8],
+) requires ek_out.len == MLKEM768_EK_LEN && dk_out.len == MLKEM768_DK_LEN {
+    mlkem768_kpke_keygen(d, mut ek_out, mut dk_out[0u64..1152u64])
+    let _ = std.slice.copy_bytes(mut dk_out[1152u64..2336u64], ek_out)
+    sha3_256_into(ek_out, mut dk_out[2336u64..2368u64])
+    let _ = std.slice.copy_bytes(mut dk_out[2368u64..2400u64], z)
+}
+
+/// Deterministic FIPS 203 `ML-KEM.Encaps_internal(ek, m)` for ML-KEM-768.
+/// Validates `ek` (length and FIPS 203 §7.2 12-bit modulus check `< 3329`), writes the `1088`-byte
+/// ciphertext into `ct_out`, and returns the `32`-byte shared secret.
+pub fn mlkem768_encaps_from_seed_into(
+    ek: [u8],
+    m: [u8; 32],
+    mut ct_out: [u8],
+) -> [u8; 32] fails { MlKemError } requires ct_out.len == MLKEM768_CT_LEN {
+    if ek.len != MLKEM768_EK_LEN { fail MlKemError.InvalidEncapsulationKey }
+    let t0: [i16; 256] = [0i16; 256]
+    let t1: [i16; 256] = [0i16; 256]
+    let t2: [i16; 256] = [0i16; 256]
+    let ok0 = mlkem_poly_frombytes_checked(ek[0u64..384u64], mut t0)
+    let ok1 = mlkem_poly_frombytes_checked(ek[384u64..768u64], mut t1)
+    let ok2 = mlkem_poly_frombytes_checked(ek[768u64..1152u64], mut t2)
+    if !ok0 || !ok1 || !ok2 { fail MlKemError.InvalidEncapsulationKey }
+
+    let g_in: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut g_in)
+    let _ = std.slice.copy_bytes(mut g_in[0u64..32u64], m)
+    sha3_256_into(ek, mut g_in[32u64..64u64])
+    let kr: [u8; 64] = sha3_512(g_in)
+    defer std.mem.volatile_zero(mut kr)
+
+    let r: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut r)
+    let _ = std.slice.copy_bytes(mut r, kr[32u64..64u64])
+    mlkem768_kpke_encrypt_decoded(t0, t1, t2, ek[1152u64..1184u64], m, r, mut ct_out)
+
+    let ss: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut ss, kr[0u64..32u64])
+    ss
+}
+
+/// FIPS 203 `ML-KEM.Decaps_internal(dk, ct)` for ML-KEM-768 with constant-time implicit rejection.
+/// Validates `dk` length, embedded `H(ek)` hash check, and `ct` length.
+pub fn mlkem768_decaps(dk: [u8], ct: [u8]) -> [u8; 32] fails { MlKemError } {
+    if dk.len != MLKEM768_DK_LEN { fail MlKemError.InvalidDecapsulationKey }
+    if ct.len != MLKEM768_CT_LEN { fail MlKemError.InvalidCiphertext }
+
+    let dk_pke: [u8] = dk[0u64..1152u64]
+    let ek_pke: [u8] = dk[1152u64..2336u64]
+    let h_stored: [u8] = dk[2336u64..2368u64]
+    let z: [u8] = dk[2368u64..2400u64]
+
+    // FIPS 203 §7.3 decapsulation key hash check + modulus check on embedded ek.
+    let h_calc: [u8; 32] = sha3_256(ek_pke)
+    let h_diff: u8 = 0u8
+    for i in 0u64..32u64 { h_diff = h_diff | (h_calc[i] ^ h_stored[i]) }
+    if h_diff != 0u8 { fail MlKemError.InvalidDecapsulationKey }
+
+    let t0: [i16; 256] = [0i16; 256]
+    let t1: [i16; 256] = [0i16; 256]
+    let t2: [i16; 256] = [0i16; 256]
+    let ok0 = mlkem_poly_frombytes_checked(ek_pke[0u64..384u64], mut t0)
+    let ok1 = mlkem_poly_frombytes_checked(ek_pke[384u64..768u64], mut t1)
+    let ok2 = mlkem_poly_frombytes_checked(ek_pke[768u64..1152u64], mut t2)
+    if !ok0 || !ok1 || !ok2 { fail MlKemError.InvalidDecapsulationKey }
+
+    let m_prime: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut m_prime)
+    mlkem768_kpke_decrypt(dk_pke, ct, mut m_prime)
+
+    let g_in: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut g_in)
+    let _ = std.slice.copy_bytes(mut g_in[0u64..32u64], m_prime)
+    let _ = std.slice.copy_bytes(mut g_in[32u64..64u64], h_stored)
+    let kr_prime: [u8; 64] = sha3_512(g_in)
+    defer std.mem.volatile_zero(mut kr_prime)
+
+    let r_prime: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut r_prime)
+    let _ = std.slice.copy_bytes(mut r_prime, kr_prime[32u64..64u64])
+
+    let c_prime: [u8; 1088] = [0u8; 1088]
+    defer std.mem.volatile_zero(mut c_prime)
+    mlkem768_kpke_encrypt_decoded(t0, t1, t2, ek_pke[1152u64..1184u64], m_prime, r_prime, mut c_prime)
+
+    // K_bar = J(z || ct) = SHAKE256(z || ct, 32)
+    let j_xof = Shake256.new()
+    defer j_xof.wipe()
+    j_xof.update(z)
+    j_xof.update(ct)
+    let k_bar: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut k_bar)
+    j_xof.finish_into_wipe(mut k_bar)
+
+    // Constant-time compare ct == c_prime and select K' vs K_bar without secret branches.
+    let c_diff: u64 = 0u64
+    for i in 0u64..MLKEM768_CT_LEN {
+        c_diff = c_diff | (ct[i] ^ c_prime[i]).to_u64()
+    }
+    let is_bad: u64 = (c_diff | (0u64.wrapping_sub(c_diff))) >> 63u64
+    let mask: u8 = ct_mask_u64(is_bad).to_u8()
+    let ss: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        let kp: u8 = kr_prime[i]
+        ss[i] = kp ^ (mask & (kp ^ k_bar[i]))
+    }
+    ss
+}

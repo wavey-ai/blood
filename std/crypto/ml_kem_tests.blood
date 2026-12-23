@@ -1,0 +1,75 @@
+/// Tests for NIST FIPS 203 ML-KEM-768 (`std/crypto/ml_kem.blood`), cross-checked
+/// byte-for-byte against Rust `fips203::ml_kem_768` deterministic KAT vectors.
+namespace std.crypto;
+
+priv fn mlkemt_hex_nibble(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { c - 48u8 }
+    else if c >= 97u8 && c <= 102u8 { c - 87u8 }
+    else { c - 55u8 }
+}
+
+priv fn mlkemt_hex32(s: str) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = (mlkemt_hex_nibble(s.byte(i * 2u64)) << 4u8) | mlkemt_hex_nibble(s.byte(i * 2u64 + 1u64))
+    }
+    out
+}
+
+test "mlkem768 deterministic keygen/encaps/decaps matches FIPS 203 Rust fips203 byte-for-byte with zero allocs" {
+    let d: [u8; 32] = [0x42u8; 32]
+    let z: [u8; 32] = [0x99u8; 32]
+    let m: [u8; 32] = [0x5au8; 32]
+    let ek: [u8; 1184] = [0u8; 1184]
+    let dk: [u8; 2400] = [0u8; 2400]
+    let ct: [u8; 1088] = [0u8; 1088]
+
+    let a0 = std.perf.heap_allocs()
+    mlkem768_keygen_from_seed_into(d, z, mut ek, mut dk)
+    let ss_e = mlkem768_encaps_from_seed_into(ek, m, mut ct)?
+    let ss_d = mlkem768_decaps(dk, ct)?
+    assert std.perf.heap_allocs() == a0
+
+    assert std.bytes.eq(ss_e, ss_d)
+    assert std.bytes.eq(ss_e, mlkemt_hex32("aaf0c3ab6d9f20c9b41099880b2a9430ba0273ef006b2292509683d9572831a9"))
+    assert std.bytes.eq(std.hash.blake3(ek), mlkemt_hex32("fa88246c20b3b266f6dd762098c644f8758af78f1214964c87e50ac969082eb3"))
+    assert std.bytes.eq(std.hash.blake3(dk), mlkemt_hex32("a63518233aacc2e004574be0584c1ec17bae1b9d4c0a2d9c51f85bde847c5167"))
+    assert std.bytes.eq(std.hash.blake3(ct), mlkemt_hex32("7009ed573696212c03f7a1dc25d2ed804b579ea8c478fa25420ec162f794fe20"))
+
+    // Corrupted ciphertext must trigger FIPS 203 implicit rejection matching fips203 exact K_bar.
+    let bad_ct: [u8; 1088] = ct
+    bad_ct[0u64] = bad_ct[0u64] ^ 0xffu8
+    let ss_rej = mlkem768_decaps(dk, bad_ct)?
+    assert !std.bytes.eq(ss_rej, ss_e)
+    // Verify K_bar == SHAKE256(z || bad_ct, 32)
+    let jx = Shake256.new()
+    jx.update(z)
+    jx.update(bad_ct)
+    let want_rej: [u8; 32] = [0u8; 32]
+    jx.finish_into_wipe(mut want_rej)
+    assert std.bytes.eq(ss_rej, want_rej)
+}
+
+test "mlkem768 rejects non-canonical encapsulation keys (>= 3329) and corrupted dk hash" {
+    let d: [u8; 32] = [0x11u8; 32]
+    let z: [u8; 32] = [0x22u8; 32]
+    let m: [u8; 32] = [0x33u8; 32]
+    let ek: [u8; 1184] = [0u8; 1184]
+    let dk: [u8; 2400] = [0u8; 2400]
+    let ct: [u8; 1088] = [0u8; 1088]
+    mlkem768_keygen_from_seed_into(d, z, mut ek, mut dk)
+
+    // Inject coefficient 3329 (0x0d01) at slot 0 of ek -> must fail InvalidEncapsulationKey.
+    let bad_ek: [u8; 1184] = ek
+    bad_ek[0u64] = 0x01u8
+    bad_ek[1u64] = (bad_ek[1u64] & 0xf0u8) | 0x0du8
+    let rej_ek = try { let _ = mlkem768_encaps_from_seed_into(bad_ek, m, mut ct)?; false } catch { MlKemError.InvalidEncapsulationKey => true, _ => false }
+    assert rej_ek
+
+    // Corrupt H(ek) inside dk -> must fail InvalidDecapsulationKey.
+    let _ = mlkem768_encaps_from_seed_into(ek, m, mut ct)?
+    let bad_dk: [u8; 2400] = dk
+    bad_dk[2336u64] = bad_dk[2336u64] ^ 1u8
+    let rej_dk = try { let _ = mlkem768_decaps(bad_dk, ct)?; false } catch { MlKemError.InvalidDecapsulationKey => true, _ => false }
+    assert rej_dk
+}
