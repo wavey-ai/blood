@@ -283,6 +283,74 @@ pub fn std.os.UdpBatch.push_to(mut b: std.os.UdpBatch, addr: std.sys.SocketAddr,
     true
 }
 
+/// Zero-copy staging for [[std.os.UdpBatch.send_connected]]: borrows the next free slot buffer
+/// (`slot_cap()` bytes) directly from the batch's `iovec` backing storage so callers can serialize
+/// or encrypt straight into the send slot with zero copies. Returns an empty slice when the batch
+/// is already full (`b.len() == b.capacity()`), or fails `EINVAL` if `b` holds unread received
+/// datagrams or datagrams staged with [[std.os.UdpBatch.push_to]]. Call [[commit_connected]] after
+/// writing to advance the staged count.
+@inline
+pub fn std.os.UdpBatch.stage_connected_slot(mut b: std.os.UdpBatch) -> [u8] fails { std.os.Errno } {
+    if b.count > 0u64 && !(b.mode is .StageConnected) {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if b.count >= b.cap { return b.buf.slice_mut(0u64, 0u64) }
+    let base: u64 = b.count * b.slot_cap
+    b.buf.slice_mut(base, base + b.slot_cap)
+}
+
+/// Commits `wlen` bytes written into the slice returned by [[std.os.UdpBatch.stage_connected_slot]].
+/// Fails `EMSGSIZE` if `wlen > b.slot_cap()`, or `EINVAL` on mode mismatch or full batch.
+@inline
+pub fn std.os.UdpBatch.commit_connected(mut b: std.os.UdpBatch, wlen: u64) fails { std.os.Errno } {
+    if wlen > b.slot_cap {
+        fail std.os.Errno { code: std.os.EMSGSIZE }
+    }
+    if b.count >= b.cap || (b.count > 0u64 && !(b.mode is .StageConnected)) {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if !(b.mode is .StageConnected) {
+        b.mode = UdpBatchMode.StageConnected
+    }
+    let idx: u64 = b.count
+    b.lens[idx] = wlen
+    b.count = idx + 1u64
+}
+
+/// Zero-copy staging for [[std.os.UdpBatch.send_to_all]]: borrows the next free slot buffer
+/// (`slot_cap()` bytes) directly from the batch's `iovec` backing storage. Returns an empty slice
+/// when full, or fails `EINVAL` on mode/unread mismatch. Call [[commit_to]] after writing.
+@inline
+pub fn std.os.UdpBatch.stage_to_slot(mut b: std.os.UdpBatch) -> [u8] fails { std.os.Errno } {
+    if b.count > 0u64 && !(b.mode is .StageTo) {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if b.count >= b.cap { return b.buf.slice_mut(0u64, 0u64) }
+    let base: u64 = b.count * b.slot_cap
+    b.buf.slice_mut(base, base + b.slot_cap)
+}
+
+/// Commits `wlen` bytes written into the slice returned by [[std.os.UdpBatch.stage_to_slot]] with
+/// destination `addr`. Fails `EMSGSIZE` if `wlen > b.slot_cap()`, or `EINVAL` on mode/full error.
+@inline
+pub fn std.os.UdpBatch.commit_to(mut b: std.os.UdpBatch, addr: std.sys.SocketAddr, wlen: u64) fails { std.os.Errno } {
+    if wlen > b.slot_cap {
+        fail std.os.Errno { code: std.os.EMSGSIZE }
+    }
+    if b.count >= b.cap || (b.count > 0u64 && !(b.mode is .StageTo)) {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if !(b.mode is .StageTo) {
+        b.mode = UdpBatchMode.StageTo
+    }
+    let idx: u64 = b.count
+    let (sa, alen): (std.os.SockAddrIn, u32) = std.os.sockaddr_encode(addr)
+    b.addrs[idx].sa = sa
+    b.addr_lens[idx] = alen
+    b.lens[idx] = wlen
+    b.count = idx + 1u64
+}
+
 /// Wires each `struct mmsghdr` / `struct iovec` slot to the backing buffer pointers whenever
 /// uninitialized or moved.
 priv fn std.os.UdpBatch.ensure_wired(mut b: std.os.UdpBatch) -> (u64, u64) {

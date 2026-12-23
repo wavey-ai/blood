@@ -475,6 +475,9 @@ pub linear struct std.sys.Uring {
     priv pbuf_ring_sz: u64 = 0,
     priv pbuf_pool: u64 = 0,
     priv pbuf_pool_sz: u64 = 0,
+    priv pbuf_count: u32 = URING_PBUF_COUNT,
+    priv pbuf_mask: u32 = URING_PBUF_MASK,
+    priv pbuf_size: u32 = URING_PBUF_SIZE,
     priv pbuf_tail_local: u32 = 0,
     priv pbuf_bid0: u16 = 0u16,
     priv pbuf_dirty: bool = false,
@@ -543,7 +546,13 @@ priv fn uring_unmap_if(addr: u64, sz: u64) {
 /// `Option.None` on non-Linux hosts, under non-native `Net` layers, or when blocked by
 /// seccomp/kernel version.
 pub fn std.sys.Uring.open(listener: std.sys.NativeSocketFd) -> std.Option<std.sys.Uring> needs { std.sys.Net } {
-    uring_open_with_entries(listener, URING_SQ_ENTRIES)
+    uring_open_with_entries_and_pbuf(listener, URING_SQ_ENTRIES, URING_PBUF_COUNT, URING_PBUF_SIZE)
+}
+
+/// Probes and opens a single-issuer Linux `io_uring` instance sized for high-rate UDP datagrams:
+/// `256 × 2048 B` (`512 KiB` total pool — 4× smaller RSS and 2× deeper burst depth than [[open]]).
+pub fn std.sys.Uring.open_dgram(listener: std.sys.NativeSocketFd) -> std.Option<std.sys.Uring> needs { std.sys.Net } {
+    uring_open_with_entries_and_pbuf(listener, URING_SQ_ENTRIES, 256u32, 2048u32)
 }
 
 /// Writes the 40-byte `struct io_uring_buf_reg`: `ring_addr`, `ring_entries`, `bgid`, `flags` and
@@ -576,17 +585,30 @@ priv fn uring_reg_pbuf(fd: i32, opcode: u32, reg: u64) -> i32 {
 /// Ubuntu's 6.8 kernels from 6.8.0-135 invert the reserved-field check (Launchpad bug 2162843):
 /// they reject the valid all-zero form with `EINVAL`, accept a nonzero one, and otherwise ignore
 /// the value. Correct kernels take the first attempt, or refuse both.
-priv fn uring_register_pbuf(reg: u64, ring_addr: u64, register: u64 -> i32) -> std.Option<u64> {
-    uring_write_pbuf_reg(reg, ring_addr, URING_PBUF_COUNT, 0u64);
+priv fn uring_register_pbuf_entries(reg: u64, ring_addr: u64, entries: u32, register: u64 -> i32) -> std.Option<u64> {
+    uring_write_pbuf_reg(reg, ring_addr, entries, 0u64);
     let err: i32 = register(reg);
     if err == 0i32 { return std.Option.Some { value: 0u64 } }
     if err != std.os.EINVAL { return std.Option.None }
-    uring_write_pbuf_reg(reg, ring_addr, URING_PBUF_COUNT, 1u64);
+    uring_write_pbuf_reg(reg, ring_addr, entries, 1u64);
     if register(reg) != 0i32 { return std.Option.None }
     std.Option.Some { value: 1u64 }
 }
 
+priv fn uring_register_pbuf(reg: u64, ring_addr: u64, register: u64 -> i32) -> std.Option<u64> {
+    uring_register_pbuf_entries(reg, ring_addr, URING_PBUF_COUNT, register)
+}
+
 priv fn uring_open_with_entries(listener: std.sys.NativeSocketFd, requested_sq: u32) -> std.Option<std.sys.Uring> needs { std.sys.Net } {
+    uring_open_with_entries_and_pbuf(listener, requested_sq, URING_PBUF_COUNT, URING_PBUF_SIZE)
+}
+
+priv fn uring_open_with_entries_and_pbuf(
+    listener: std.sys.NativeSocketFd,
+    requested_sq: u32,
+    pbuf_count: u32,
+    pbuf_size: u32,
+) -> std.Option<std.sys.Uring> needs { std.sys.Net } {
     if !std.os.linux() || requested_sq == 0u32 { return std.Option.None }
     if uring_check_native(listener) < 0 { return std.Option.None }
     let scratch: u64 = provide { UringSys } {
@@ -655,7 +677,7 @@ priv fn uring_open_with_entries(listener: std.sys.NativeSocketFd, requested_sq: 
         UringSys.mmap(0u64, sqes_sz, std.rt.PROT_READ | std.rt.PROT_WRITE, rw_shared, fd, URING_OFF_SQES)
     };
     let pbuf_ring_sz: u64 = 4096u64;
-    let pbuf_pool_sz: u64 = URING_PBUF_COUNT.to_u64() * URING_PBUF_SIZE.to_u64();
+    let pbuf_pool_sz: u64 = pbuf_count.to_u64() * pbuf_size.to_u64();
     let pbuf_ring: u64 = provide { UringSys } {
         UringSys.mmap(0u64, pbuf_ring_sz, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0u64)
     };
@@ -693,6 +715,7 @@ priv fn uring_open_with_entries(listener: std.sys.NativeSocketFd, requested_sq: 
         cq_tail_ptr: cq_ring + cq_off_tail,
         cqes: cq_ring + cq_off_cqes,
         pbuf_ring, pbuf_ring_sz, pbuf_pool, pbuf_pool_sz,
+        pbuf_count, pbuf_mask: pbuf_count - 1u32, pbuf_size,
         scratch_page: scratch,
         ts_scratch, ts_scratch_sz,
         defer_taskrun,
@@ -713,9 +736,9 @@ priv fn uring_open_with_entries(listener: std.sys.NativeSocketFd, requested_sq: 
         uring_store_u32(arr, i.to_u64() * 4u64, i);
     }
 
-    // Register provided buffer ring (bgid = 0, 128 x 16 KiB).
+    // Register provided buffer ring (bgid = 0, pbuf_count x pbuf_size).
     let reg: u64 = scratch + 256u64;
-    match uring_register_pbuf(reg, pbuf_ring, { r => uring_reg_pbuf(fd, URING_REG_PBUF_RING, r) }) {
+    match uring_register_pbuf_entries(reg, pbuf_ring, pbuf_count, { r => uring_reg_pbuf(fd, URING_REG_PBUF_RING, r) }) {
         .Some { value: resv } => { u.pbuf_resv = resv },
         .None => {
             std.sys.Uring.close(move u);
@@ -723,15 +746,15 @@ priv fn uring_open_with_entries(listener: std.sys.NativeSocketFd, requested_sq: 
         },
     }
     u.pbuf_registered = true;
-    for i: u32 in 0u32..URING_PBUF_COUNT {
+    for i: u32 in 0u32..pbuf_count {
         let e: u64 = pbuf_ring + i.to_u64() * 16u64;
-        uring_store_u64(e, 0u64, pbuf_pool + i.to_u64() * URING_PBUF_SIZE.to_u64());
-        uring_store_u32(e, 8u64, URING_PBUF_SIZE);
+        uring_store_u64(e, 0u64, pbuf_pool + i.to_u64() * pbuf_size.to_u64());
+        uring_store_u32(e, 8u64, pbuf_size);
         uring_store_u16(e, 12u64, i.to_u16());
         uring_store_u16(e, 14u64, 0u16);
     }
     u.pbuf_bid0 = 0u16;
-    u.pbuf_tail_local = URING_PBUF_COUNT;
+    u.pbuf_tail_local = pbuf_count;
     u.pbuf_dirty = true;
     std.rt.atomic_store_at<u32>(u.cq_head_ptr, u.cq_head_local, std.sync.Ordering.Release);
     u.publish_pbuf();
@@ -1893,6 +1916,23 @@ pub fn std.sys.Uring.submit_and_wait(mut u: std.sys.Uring, min_complete: u32) ->
     u.submit_and_wait_blocking(min_complete, to_submit, flags, init_state)
 }
 
+/// Publishes recycled provided buffers and queued SQEs, waits up to `timeout_ns` via
+/// `IORING_ENTER_EXT_ARG` for at least `min_complete` CQEs, and refreshes `cq_tail_cached`.
+/// Maps `-ETIME` to `0` so deadline-driven event loops wake cleanly without timeout SQEs.
+@overflow(wrap)
+pub fn std.sys.Uring.submit_and_wait_timeout(mut u: std.sys.Uring, min_complete: u32, timeout_ns: u64) -> i32 {
+    if !std.os.linux() || u.fd < 0 { return -std.os.EBADF }
+    std.rt.atomic_store_at<u32>(u.cq_head_ptr, u.cq_head_local, std.sync.Ordering.Release);
+    u.publish_pbuf();
+    let to_submit: u32 = u.sq_pending;
+    if to_submit > 0u32 {
+        std.rt.atomic_store_at<u32>(u.sq_tail_ptr, u.sq_tail_local, std.sync.Ordering.Release);
+    }
+    let (got, _): (i32, u32) = u.enter_once(to_submit, min_complete, URING_ENTER_GETEVENTS, timeout_ns);
+    u.cq_tail_cached = std.rt.atomic_load_at<u32>(u.cq_tail_ptr, std.sync.Ordering.Acquire);
+    if got == -URING_LINUX_ETIME { 0i32 } else { got }
+}
+
 @inline
 @overflow(wrap)
 pub fn std.sys.Uring.pop_cqe(mut u: std.sys.Uring) -> std.sys.UringCqe {
@@ -1948,26 +1988,51 @@ pub fn std.sys.Uring.commit_cq(u: std.sys.Uring) {
 
 namespace std;
 
-/// Appends `len` bytes from provided buffer `bid` onto `dst` (no-op when `bid >= 128`).
+/// Appends `len` bytes from provided buffer `bid` onto `dst` (no-op when `bid >= pbuf_count`).
 @inline
 pub fn std.sys.Uring.copy_buf_into(u: std.sys.Uring, bid: u16, len: u32, mut dst: std.bytes.Bytes) {
-    if u.fd < 0 || u.pbuf_pool == 0u64 || len == 0u32 || bid.to_u32() >= std.sys.URING_PBUF_COUNT { return }
-    let n: u64 = if len > std.sys.URING_PBUF_SIZE { std.sys.URING_PBUF_SIZE.to_u64() } else { len.to_u64() };
-    let src_addr: u64 = u.pbuf_pool + bid.to_u64() * std.sys.URING_PBUF_SIZE.to_u64();
+    if u.fd < 0 || u.pbuf_pool == 0u64 || len == 0u32 || bid.to_u32() >= u.pbuf_count { return }
+    let n: u64 = if len > u.pbuf_size { u.pbuf_size.to_u64() } else { len.to_u64() };
+    let src_addr: u64 = u.pbuf_pool + bid.to_u64() * u.pbuf_size.to_u64();
     bytes_push_from_raw(mut dst, src_addr, n)
+}
+
+/// Copies up to `min(len, dst.len)` bytes from provided buffer `bid` directly into `dst`
+/// with zero heap allocations, returning the number of bytes copied.
+@inline
+pub fn std.sys.Uring.copy_buf_into_slice(u: std.sys.Uring, bid: u16, len: u32, mut dst: [u8]) -> u64 {
+    if u.fd < 0 || u.pbuf_pool == 0u64 || len == 0u32 || bid.to_u32() >= u.pbuf_count { return 0u64 }
+    let n: u64 = if len > u.pbuf_size { u.pbuf_size.to_u64() } else { len.to_u64() };
+    let src_addr: u64 = u.pbuf_pool + bid.to_u64() * u.pbuf_size.to_u64();
+    bytes_copy_from_raw_slice(mut dst, src_addr, n)
+}
+
+@overflow(trap)
+priv fn uring_pbuf_slice(u: std.sys.Uring, addr: u64, len: u64) -> [u8] = @intrinsic("rt_slice_from_parts");
+
+/// Zero-copy read-only slice view into provided buffer `bid` (`min(len, pbuf_size)` bytes).
+/// Borrows `u` so callers cannot recycle/publish buffers or close the ring while the slice is live.
+@inline
+pub fn std.sys.Uring.buf_view(u: std.sys.Uring, bid: u16, len: u32) -> [u8] {
+    if u.fd < 0 || u.pbuf_pool == 0u64 || len == 0u32 || bid.to_u32() >= u.pbuf_count {
+        return b""
+    }
+    let n: u64 = if len > u.pbuf_size { u.pbuf_size.to_u64() } else { len.to_u64() };
+    let src_addr: u64 = u.pbuf_pool + bid.to_u64() * u.pbuf_size.to_u64();
+    uring_pbuf_slice(u, src_addr, n)
 }
 
 namespace std.sys;
 
-/// Returns provided buffer `bid` to the ring (no-op when `bid >= 128`; published on the next [[submit_and_wait]]).
+/// Returns provided buffer `bid` to the ring (no-op when `bid >= pbuf_count`; published on the next [[submit_and_wait]]).
 @inline
 @overflow(wrap)
 pub fn std.sys.Uring.recycle_buf(mut u: std.sys.Uring, bid: u16) {
-    if u.fd < 0 || u.pbuf_ring == 0u64 || bid.to_u32() >= URING_PBUF_COUNT { return }
-    let idx: u32 = u.pbuf_tail_local & URING_PBUF_MASK;
+    if u.fd < 0 || u.pbuf_ring == 0u64 || bid.to_u32() >= u.pbuf_count { return }
+    let idx: u32 = u.pbuf_tail_local & u.pbuf_mask;
     let e: u64 = u.pbuf_ring + idx.to_u64() * 16u64;
-    uring_store_u64(e, 0u64, u.pbuf_pool + bid.to_u64() * URING_PBUF_SIZE.to_u64());
-    uring_store_u32(e, 8u64, URING_PBUF_SIZE);
+    uring_store_u64(e, 0u64, u.pbuf_pool + bid.to_u64() * u.pbuf_size.to_u64());
+    uring_store_u32(e, 8u64, u.pbuf_size);
     uring_store_u16(e, 12u64, bid);
     if idx == 0u32 { u.pbuf_bid0 = bid }
     u.pbuf_tail_local += 1u32;

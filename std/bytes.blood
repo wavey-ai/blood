@@ -1400,6 +1400,16 @@ priv fn bytes_push_from_raw(mut b: std.bytes.Bytes, src_addr: u64, n: u64) {
     b.push_from_raw(src_addr, n)
 }
 
+/// Package-internal zero-alloc raw-address copy into a caller slice for sibling `std/sys/` files.
+@inline
+priv fn bytes_copy_from_raw_slice(mut dst: [u8], src_addr: u64, n: u64) -> u64 {
+    let take: u64 = if n < dst.len { n } else { dst.len };
+    if take > 0u64 {
+        bytes_memmove_raw(bytes_slice_ptr_mut(mut dst), 0u64, src_addr, 0u64, take);
+    }
+    take
+}
+
 priv fn std.bytes.Bytes.read_borrowed_range(mut b: std.bytes.Bytes, fd: std.os.BorrowedFd, start: u64, end: u64) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
     let tail: [u8] = b.data.slice_u8_mut(start, end);
     let n: u64 = fd.read(mut tail)?;

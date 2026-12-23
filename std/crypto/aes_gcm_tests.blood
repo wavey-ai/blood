@@ -669,7 +669,7 @@ test "AesGcmKey.open_into matches open with zero heap allocations and leaves out
                 let bad_sealed = sealed.clone()
                 bad_sealed[plen + 15u64] = bad_sealed[plen + 15u64] ^ 1u8
                 let sentinel: Vec<u8> = Vec.filled(plen, 0xa5u8)
-                let bad_ok = try { ak.open_into(nonce, av, bad_sealed.view_of(), mut sentinel)?; false } catch { AeadError.BadTag => true, _ => false }
+                let bad_ok = try { ak.open_into(nonce, av, bad_sealed.view_of(), mut sentinel)?; false } catch { AeadError.BadTag => true, AeadError.InvalidKeyLength | AeadError.InvalidNonceLength | AeadError.InputTooLong => false }
                 assert bad_ok
                 for j in 0..plen { assert sentinel[j] == 0xa5u8 }
             }
@@ -679,7 +679,7 @@ test "AesGcmKey.open_into matches open with zero heap allocations and leaves out
         ak.seal_into(nonce, b"aad", b"0123456789abcdef", mut s16)?
         ak.wipe()
         let out16: [u8; 16] = [0x77u8; 16]
-        let wiped_bad = try { ak.open_into(nonce, b"aad", s16.view_of(), mut out16)?; false } catch { AeadError.BadTag => true, _ => false }
+        let wiped_bad = try { ak.open_into(nonce, b"aad", s16.view_of(), mut out16)?; false } catch { AeadError.BadTag => true, AeadError.InvalidKeyLength | AeadError.InvalidNonceLength | AeadError.InputTooLong => false }
         assert wiped_bad
         for j in 0..16 { assert out16[j] == 0x77u8 }
     }

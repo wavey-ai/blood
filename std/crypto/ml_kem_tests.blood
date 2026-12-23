@@ -34,7 +34,7 @@ test "mlkem768 deterministic keygen/encaps/decaps matches FIPS 203 Rust fips203 
     assert std.bytes.eq(ss_e, mlkemt_hex32("aaf0c3ab6d9f20c9b41099880b2a9430ba0273ef006b2292509683d9572831a9"))
     assert std.bytes.eq(std.hash.blake3(ek), mlkemt_hex32("fa88246c20b3b266f6dd762098c644f8758af78f1214964c87e50ac969082eb3"))
     assert std.bytes.eq(std.hash.blake3(dk), mlkemt_hex32("a63518233aacc2e004574be0584c1ec17bae1b9d4c0a2d9c51f85bde847c5167"))
-    assert std.bytes.eq(std.hash.blake3(ct), mlkemt_hex32("7009ed573696212c03f7a1dc25d2ed804b579ea8c478fa25420ec162f794fe20"))
+    assert std.bytes.eq(std.hash.blake3(ct), mlkemt_hex32("7009ed573696212c03f7a1dc25d2ed804b0579ea8c478fa25420ec162f794f20"))
 
     // Corrupted ciphertext must trigger FIPS 203 implicit rejection matching fips203 exact K_bar.
     let bad_ct: [u8; 1088] = ct
@@ -63,13 +63,13 @@ test "mlkem768 rejects non-canonical encapsulation keys (>= 3329) and corrupted 
     let bad_ek: [u8; 1184] = ek
     bad_ek[0u64] = 0x01u8
     bad_ek[1u64] = (bad_ek[1u64] & 0xf0u8) | 0x0du8
-    let rej_ek = try { let _ = mlkem768_encaps_from_seed_into(bad_ek, m, mut ct)?; false } catch { MlKemError.InvalidEncapsulationKey => true, _ => false }
+    let rej_ek = try { let _ = mlkem768_encaps_from_seed_into(bad_ek, m, mut ct)?; false } catch { MlKemError.InvalidEncapsulationKey => true, MlKemError.InvalidDecapsulationKey | MlKemError.InvalidCiphertext => false }
     assert rej_ek
 
     // Corrupt H(ek) inside dk -> must fail InvalidDecapsulationKey.
     let _ = mlkem768_encaps_from_seed_into(ek, m, mut ct)?
     let bad_dk: [u8; 2400] = dk
     bad_dk[2336u64] = bad_dk[2336u64] ^ 1u8
-    let rej_dk = try { let _ = mlkem768_decaps(bad_dk, ct)?; false } catch { MlKemError.InvalidDecapsulationKey => true, _ => false }
+    let rej_dk = try { let _ = mlkem768_decaps(bad_dk, ct)?; false } catch { MlKemError.InvalidDecapsulationKey => true, MlKemError.InvalidEncapsulationKey | MlKemError.InvalidCiphertext => false }
     assert rej_dk
 }

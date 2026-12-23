@@ -461,3 +461,53 @@ test "UdpBatch sends and receives batches on Linux connected, unconnected, IPv6,
         }
     }
 }
+
+test "UdpBatch zero-copy slot staging and commit" {
+    let ok: bool = try {
+        let b: std.os.UdpBatch = std.os.UdpBatch.new(2u64, 16u64)
+        {
+            let s0: [u8] = b.stage_connected_slot()?
+            assert s0.len == 16u64
+            s0[0u64] = 0xAAu8
+            s0[1u64] = 0xBBu8
+            s0[2u64] = 0xCCu8
+        }
+        b.commit_connected(3u64)?
+        assert b.len() == 1u64
+        assert b.packet(0u64).eq([0xAAu8, 0xBBu8, 0xCCu8])
+
+        // Mode mismatch rejects stage_to_slot with EINVAL.
+        let bad_mode: i32 = try { let _ = b.stage_to_slot()?; 0i32 } catch { std.os.Errno { code } => code }
+        assert bad_mode == std.os.EINVAL
+
+        // Oversize commit fails EMSGSIZE without mutating count.
+        let bad_sz: i32 = try { b.commit_connected(17u64)?; 0i32 } catch { std.os.Errno { code } => code }
+        assert bad_sz == std.os.EMSGSIZE
+        assert b.len() == 1u64
+
+        // Fill slot 1 and verify full batch returns an empty slice.
+        {
+            let s1: [u8] = b.stage_connected_slot()?
+            assert s1.len == 16u64
+            s1[0u64] = 0x42u8
+        }
+        b.commit_connected(1u64)?
+        assert b.len() == 2u64
+        assert b.stage_connected_slot()?.len == 0u64
+
+        // Clear and test unconnected stage_to_slot / commit_to.
+        b.clear()
+        let dst: std.sys.SocketAddr = std.sys.SocketAddr.localhost(9001u16)
+        {
+            let t0: [u8] = b.stage_to_slot()?
+            assert t0.len == 16u64
+            t0[0u64] = 0x10u8
+            t0[1u64] = 0x20u8
+        }
+        b.commit_to(dst, 2u64)?
+        assert b.len() == 1u64
+        assert b.packet(0u64).eq([0x10u8, 0x20u8])
+        true
+    } catch { std.os.Errno { .. } => false }
+    assert ok
+}
