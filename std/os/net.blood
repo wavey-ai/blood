@@ -2318,6 +2318,7 @@ pub fn std.os.UdpBatch.recv(mut b: std.os.UdpBatch, fd: std.os.Fd, connected: bo
             net_store_u32(msgs_ptr, msg_off + 56u64, 0u32)
         }
         b.last_rx_connected = connected
+        b.last_rx = 0u64
         let raw: i32 = fd.raw
         let got: i32 = loop {
             let attempt: std.os.Attempt<i32> = try {
@@ -2464,6 +2465,7 @@ pub fn std.os.UdpBatch.send_connected(mut b: std.os.UdpBatch, fd: std.os.Fd) -> 
             net_store_u32(msgs_ptr, msg_off + 48u64, 0u32)
             net_store_u32(msgs_ptr, msg_off + 56u64, 0u32)
         }
+        if n > b.last_rx { b.last_rx = n }
         let raw: i32 = fd.raw
         let sent: i32 = loop {
             let attempt: std.os.Attempt<i32> = try {
@@ -2529,6 +2531,7 @@ pub fn std.os.UdpBatch.send_to_all(mut b: std.os.UdpBatch, fd: std.os.Fd) -> u64
             net_store_u32(msgs_ptr, msg_off + 48u64, 0u32)
             net_store_u32(msgs_ptr, msg_off + 56u64, 0u32)
         }
+        if n > b.last_rx { b.last_rx = n }
         let raw: i32 = fd.raw
         let sent: i32 = loop {
             let attempt: std.os.Attempt<i32> = try {
