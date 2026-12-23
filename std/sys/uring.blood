@@ -690,7 +690,7 @@ priv fn uring_open_with_entries(listener: std.sys.NativeSocketFd, requested_sq: 
     uring_store_u32(reg, 8u64, URING_PBUF_COUNT);
     uring_store_u16(reg, 12u64, URING_BGID);
     uring_store_u16(reg, 14u64, 0u16);
-        let reg_ok: bool = provide { UringSys } {
+    let reg_ok: bool = provide { UringSys } {
         try {
             let _ = UringSys.reg(URING_SYS_REGISTER, fd.to_u32(), URING_REG_PBUF_RING, reg, 1u32)?;
             true
