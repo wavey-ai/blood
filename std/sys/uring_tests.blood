@@ -1504,3 +1504,151 @@ test "Uring: live multishot recv keeps delivering as buffers are recycled past t
         }
     }
 }
+
+test "Uring: live UDP push_send_to, push_send_gso, and zero-copy buf_view" {
+    if !std.os.linux() || !ut_uring_available() { return }
+    provide { std.os.Libc, std.sys.Net.Live } {
+        let rx_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?;
+        defer { std.sys.Net.close_quiet(move rx_fd) };
+        let rx_port: u16 = std.sys.Net.local_port(rx_fd)?;
+        let rx_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(rx_port);
+        let tx_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?;
+        defer { std.sys.Net.close_quiet(move tx_fd) };
+
+        let nat_rx: std.sys.NativeSocketFd = match std.sys.Net.native_fd(rx_fd) {
+            .Some { value: n } => n,
+            .None => { assert false; return },
+        };
+        let nat_tx: std.sys.NativeSocketFd = match std.sys.Net.native_fd(tx_fd) {
+            .Some { value: n } => n,
+            .None => { assert false; return },
+        };
+        let ring: std.sys.Uring = match std.sys.Uring.open_dgram(nat_rx) {
+            .Some { value: u } => u,
+            .None => { assert false; return },
+        };
+        defer { std.sys.Uring.close(move ring) };
+
+        assert ring.push_recv_mshot(nat_rx, 1u64);
+        // 1. push_send_to on unconnected UDP socket (IPv4)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.Vec.filled(64u64, 0u8));
+        let _ = std.slice.copy_bytes(mut buf.slice_mut(4u64, 12u64), b"helloto!");
+        assert ring.push_send_to(nat_tx, rx_addr, move buf, 4u64, 8u64, 10u64) is .Queued;
+        let _ = ring.submit_and_wait_timeout(2u32, 500_000_000u64);
+        let saw_send: bool = false;
+        let saw_recv: bool = false;
+        let reclaimed_len: u64 = 0u64;
+        for _ in 0u64..4u64 {
+            loop {
+                let cqe: std.sys.UringCqe = ring.pop_cqe();
+                if !cqe.ok { break }
+                if cqe.has_send_buf {
+                    assert cqe.user_data == 10u64 && cqe.res == 8i32;
+                    let back: std.bytes.Bytes = ring.take_send_buf();
+                    reclaimed_len = back.len();
+                    saw_send = true;
+                } else if cqe.user_data == 1u64 && cqe.res > 0i32 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
+                    let bid: u16 = (cqe.flags >> 16u32).to_u16();
+                    assert std.bytes.eq(ring.buf_view(bid, cqe.res.to_u32()), b"helloto!");
+                    ring.recycle_buf(bid);
+                    saw_recv = true;
+                }
+            }
+            ring.commit_cq();
+            if saw_send && saw_recv { break }
+            let _ = ring.submit_and_wait_timeout(1u32, 200_000_000u64);
+        }
+        assert saw_send && saw_recv && reclaimed_len == 64u64;
+
+        // 2. Connect tx_fd and test push_send_gso (2 segments of 100 B = 200 B)
+        std.os.connect_fd(tx_fd, rx_addr)?;
+        let gbuf: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.Vec.filled(256u64, 0x5au8));
+        assert ring.push_send_gso(nat_tx, move gbuf, 0u64, 200u64, 100u16, 20u64) is .Queued;
+        let _ = ring.submit_and_wait_timeout(3u32, 500_000_000u64);
+        let got_segs: u64 = 0u64;
+        let saw_gso_send: bool = false;
+        for _ in 0u64..4u64 {
+            loop {
+                let cqe: std.sys.UringCqe = ring.pop_cqe();
+                if !cqe.ok { break }
+                if cqe.has_send_buf {
+                    assert cqe.user_data == 20u64 && cqe.res == 200i32;
+                    let back: std.bytes.Bytes = ring.take_send_buf();
+                    assert back.len() == 256u64;
+                    saw_gso_send = true;
+                } else if cqe.user_data == 1u64 && cqe.res > 0i32 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
+                    let bid: u16 = (cqe.flags >> 16u32).to_u16();
+                    let v: [u8] = ring.buf_view(bid, cqe.res.to_u32());
+                    assert v.len == 100u64 && v[0u64] == 0x5au8 && v[99u64] == 0x5au8;
+                    ring.recycle_buf(bid);
+                    got_segs += 1u64;
+                }
+            }
+            ring.commit_cq();
+            if saw_gso_send && got_segs == 2u64 { break }
+            let _ = ring.submit_and_wait_timeout(1u32, 200_000_000u64);
+        }
+        assert saw_gso_send && got_segs == 2u64;
+    }
+}
+
+test "Uring: live UDP push_recvmsg_mshot peer+payload and submit_and_wait_batch" {
+    if !std.os.linux() || !ut_uring_available() { return }
+    provide { std.os.Libc, std.sys.Net.Live } {
+        let rx_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?;
+        defer { std.sys.Net.close_quiet(move rx_fd) };
+        let rx_port: u16 = std.sys.Net.local_port(rx_fd)?;
+        let rx_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(rx_port);
+        let tx_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?;
+        defer { std.sys.Net.close_quiet(move tx_fd) };
+        let tx_port: u16 = std.sys.Net.local_port(tx_fd)?;
+        let tx_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(tx_port);
+
+        let nat_rx: std.sys.NativeSocketFd = match std.sys.Net.native_fd(rx_fd) {
+            .Some { value: n } => n,
+            .None => { assert false; return },
+        };
+        let nat_tx: std.sys.NativeSocketFd = match std.sys.Net.native_fd(tx_fd) {
+            .Some { value: n } => n,
+            .None => { assert false; return },
+        };
+        let ring: std.sys.Uring = match std.sys.Uring.open_dgram(nat_rx) {
+            .Some { value: u } => u,
+            .None => { assert false; return },
+        };
+        defer { std.sys.Uring.close(move ring) };
+
+        assert ring.push_recvmsg_mshot(nat_rx, 1u64);
+        for k: u32 in 0u32..4u32 {
+            let b: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.Vec.filled(16u64, 0u8));
+            let _ = std.slice.copy_bytes(mut b.slice_mut(0u64, 5u64), b"msg42");
+            assert ring.push_send_to(nat_tx, rx_addr, move b, 0u64, 5u64, 30u64 + k.to_u64()) is .Queued;
+        }
+        let _ = ring.submit_and_wait_batch(5u32, 3u32, 500_000_000u64, 500u32);
+        let got_sends: u32 = 0u32;
+        let got_recvs: u32 = 0u32;
+        for _ in 0u64..4u64 {
+            loop {
+                let cqe: std.sys.UringCqe = ring.pop_cqe();
+                if !cqe.ok { break }
+                if cqe.has_send_buf {
+                    assert cqe.res == 5i32;
+                    let _ = ring.take_send_buf();
+                    got_sends += 1u32;
+                } else if cqe.user_data == 1u64 && cqe.res > 0i32 && (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32 {
+                    let bid: u16 = (cqe.flags >> 16u32).to_u16();
+                    let p: [u8] = ring.recvmsg_payload(bid, cqe.res.to_u32());
+                    assert std.bytes.eq(p, b"msg42");
+                    let peer_opt: std.Option<std.sys.SocketAddr> = ring.recvmsg_peer(bid, cqe.res.to_u32());
+                    assert match peer_opt { .Some { value: a } => a == tx_addr, .None => false };
+                    ring.recycle_buf(bid);
+                    got_recvs += 1u32;
+                }
+            }
+            ring.commit_cq();
+            if got_sends == 4u32 && got_recvs == 4u32 { break }
+            let _ = ring.submit_and_wait_batch(1u32, 3u32, 200_000_000u64, 200u32);
+        }
+        assert got_sends == 4u32 && got_recvs == 4u32;
+    }
+}

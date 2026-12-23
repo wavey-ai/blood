@@ -52,6 +52,7 @@ priv const URING_SETUP_SINGLE_ISSUER: u32 = 0x1000u32;
 priv const URING_SETUP_DEFER_TASKRUN: u32 = 0x2000u32;
 priv const URING_FEAT_SINGLE_MMAP: u32 = 0x1u32;
 priv const URING_FEAT_EXT_ARG: u32 = 0x100u32;
+priv const URING_FEAT_MIN_TIMEOUT: u32 = 0x8000u32;
 priv const URING_SQ_CQ_OVERFLOW: u32 = 0x2u32;
 priv const URING_SQ_TASKRUN: u32 = 0x4u32;
 
@@ -74,7 +75,19 @@ priv const URING_OFF_SQES: u64 = 0x1000_0000u64;
 priv const URING_OP_POLL_ADD: u8 = 6u8;
 priv const URING_POLL_ADD_MULTI: u32 = 0x1u32;
 priv const URING_POLL_IN_MASK: u32 = 0x2001u32;
+priv const URING_OP_SENDMSG: u8 = 9u8;
+priv const URING_OP_RECVMSG: u8 = 10u8;
 priv const URING_OP_TIMEOUT: u8 = 11u8;
+priv const URING_SCRATCH_RECVMSG_HDR_OFF: u64 = 576u64;
+priv const URING_RECVMSG_NAME_CAP: u32 = 28u32;
+priv const URING_RECVMSG_PAYLOAD_OFF: u64 = 44u64;
+priv const URING_SCRATCH_SENDMSG_OFF: u64 = 640u64;
+priv const URING_SCRATCH_SENDMSG_STRIDE: u64 = 104u64;
+priv const URING_SCRATCH_SENDMSG_SLOTS: u64 = 32u64;
+priv const URING_SOL_UDP: u32 = 17u32;
+priv const URING_UDP_SEGMENT: u32 = 103u32;
+priv const URING_AF_INET_LINUX: u16 = 2u16;
+priv const URING_AF_INET6_LINUX: u16 = 10u16;
 priv const URING_OP_ACCEPT: u8 = 13u8;
 priv const URING_OP_ASYNC_CANCEL: u8 = 14u8;
 priv const URING_ASYNC_CANCEL_ALL: u32 = 0x1u32;
@@ -131,6 +144,10 @@ priv fn uring_load_u32(base: u64, off: u64) -> u32 {
 @inline
 priv fn uring_store_u32(base: u64, off: u64, v: u32) {
     std.rt.atomic_store_at<u32>(base + off, v, std.sync.Ordering.Relaxed)
+}
+@inline
+priv fn uring_load_u16(base: u64, off: u64) -> u16 {
+    uring_load_u8(base, off).to_u16() | (uring_load_u8(base, off + 1u64).to_u16() << 8u16)
 }
 @inline
 priv fn uring_store_u16(base: u64, off: u64, v: u16) {
@@ -487,6 +504,7 @@ pub linear struct std.sys.Uring {
     priv pbuf_registered: bool = false,
     priv pbuf_resv: u64 = 0u64,
     priv defer_taskrun: bool = false,
+    priv has_min_timeout: bool = false,
     priv has_submitted: bool = false,
     priv accept_uds: std.Vec<u64> = std.Vec.new<u64>(),
     priv recvs_inflight: u32 = 0u32,
@@ -719,7 +737,12 @@ priv fn uring_open_with_entries_and_pbuf(
         scratch_page: scratch,
         ts_scratch, ts_scratch_sz,
         defer_taskrun,
+        has_min_timeout: (features & URING_FEAT_MIN_TIMEOUT) != 0u32,
     };
+    // Initialize fixed msghdr template for multishot IORING_OP_RECVMSG at scratch + 576 (56 B).
+    let rm_hdr: u64 = scratch + URING_SCRATCH_RECVMSG_HDR_OFF;
+    uring_zero_page(rm_hdr, 56u64);
+    uring_store_u32(rm_hdr, 8u64, URING_RECVMSG_NAME_CAP);
     u.sq_mask = uring_load_u32(sq_ring, sq_off_mask);
     u.cq_mask = uring_load_u32(cq_ring, cq_off_mask);
     if u.sq_mask != sq_entries - 1u32 {
@@ -1377,6 +1400,31 @@ pub fn std.sys.Uring.push_recv_mshot(mut u: std.sys.Uring, fd: std.sys.NativeSoc
     true
 }
 
+/// Queues multishot `IORING_OP_RECVMSG` with buffer selection (`PBUF_RING`), returning both the
+/// sender `sockaddr` (`AF_INET`/`AF_INET6`) and zero-copy payload inside each provided buffer.
+/// Read payload via [[std.sys.Uring.recvmsg_payload]] and peer via [[std.sys.Uring.recvmsg_peer]].
+@inline
+pub fn std.sys.Uring.push_recvmsg_mshot(mut u: std.sys.Uring, fd: std.sys.NativeSocketFd, user_data: u64) -> bool needs { std.sys.Net } {
+    if u.fd < 0 || (user_data & URING_TAG_MASK) != 0u64 || u.scratch_page == 0u64 || u.scratch_page == std.rt.MAP_FAILED {
+        return false
+    }
+    let raw: i32 = uring_check_native(fd);
+    if raw < 0 { return false }
+    let sqe: u64 = u.next_sqe();
+    if sqe == 0u64 { return false }
+    uring_store_u8(sqe, 0u64, URING_OP_RECVMSG);
+    uring_store_u8(sqe, 1u64, URING_IOSQE_BUFFER_SELECT);
+    uring_store_u16(sqe, 2u64, URING_RECV_MULTISHOT);
+    uring_store_u32(sqe, 4u64, raw.to_u32());
+    uring_store_u64(sqe, 16u64, u.scratch_page + URING_SCRATCH_RECVMSG_HDR_OFF);
+    uring_store_u32(sqe, 24u32.to_u64(), 0u32);
+    uring_store_u32(sqe, 28u64, 0u32);
+    uring_store_u64(sqe, 32u64, URING_RECV_UD_BIT | user_data);
+    uring_store_u16(sqe, 40u64, URING_BGID);
+    u.recvs_inflight += 1u32;
+    true
+}
+
 /// Moves `tx` into the ring and queues `IORING_OP_SEND` (`MSG_NOSIGNAL`) over `tx[from..]`.
 /// The ring retains ownership of `tx` (keeping its heap allocation alive and unmutated) until the
 /// matching completion CQE is reaped via [[std.sys.Uring.pop_cqe]] (reclaim with
@@ -1398,6 +1446,173 @@ pub fn std.sys.Uring.push_send(mut u: std.sys.Uring, fd: std.sys.NativeSocketFd,
     uring_store_u32(sqe, 4u64, raw.to_u32());
     uring_store_u64(sqe, 16u64, ptr);
     uring_store_u32(sqe, 24u64, n);
+    uring_store_u32(sqe, 28u64, std.os.MSG_NOSIGNAL.to_u32());
+    uring_store_u64(sqe, 32u64, URING_SEND_UD_BIT | slot.to_u64());
+    std.sys.UringSendPush.Queued
+}
+
+/// Moves `tx` into the ring and queues `IORING_OP_SEND` (`MSG_NOSIGNAL`) over the exact subrange
+/// `tx[from..from + len]` without modifying `tx.len()`, so fixed-capacity buffer pools can be
+/// reused via [[std.sys.Uring.take_send_buf]] with zero reallocations and zero re-zeroing.
+@inline
+pub fn std.sys.Uring.push_send_range(mut u: std.sys.Uring, fd: std.sys.NativeSocketFd, move tx: std.bytes.Bytes, from: u64, len: u64, user_data: u64) -> std.sys.UringSendPush needs { std.sys.Net } {
+    if len == 0u64 || from >= tx.len() || len > tx.len() - from {
+        return std.sys.UringSendPush.Empty { buf: move tx }
+    }
+    if u.fd < 0 || (user_data & URING_TAG_MASK) != 0u64 || !u.sends.can_insert() {
+        return std.sys.UringSendPush.Full { buf: move tx }
+    }
+    let raw: i32 = uring_check_native(fd);
+    if raw < 0 { return std.sys.UringSendPush.Full { buf: move tx } }
+    let sqe: u64 = u.next_sqe();
+    if sqe == 0u64 { return std.sys.UringSendPush.Full { buf: move tx } }
+    let (slot, ptr, max_n): (u32, u64, u32) = u.sends.insert(move tx, from, user_data);
+    let req_n: u32 = if len > 0x7fff_ffffu64 { 0x7fff_ffffu32 } else { len.to_u32() };
+    let n: u32 = if req_n < max_n { req_n } else { max_n };
+    uring_store_u8(sqe, 0u64, URING_OP_SEND);
+    uring_store_u32(sqe, 4u64, raw.to_u32());
+    uring_store_u64(sqe, 16u64, ptr);
+    uring_store_u32(sqe, 24u64, n);
+    uring_store_u32(sqe, 28u64, std.os.MSG_NOSIGNAL.to_u32());
+    uring_store_u64(sqe, 32u64, URING_SEND_UD_BIT | slot.to_u64());
+    std.sys.UringSendPush.Queued
+}
+
+/// Moves `tx` into the ring and queues `IORING_OP_SENDMSG` (`MSG_NOSIGNAL`) over
+/// `tx[from..from + len]` with an inline `SOL_UDP` / `UDP_SEGMENT` (`gso_size`) ancillary control
+/// message stored in `scratch_page`, eliminating per-size `setsockopt(UDP_SEGMENT)` syscalls and
+/// pipeline stalls. When `gso_size == 0`, falls through directly to [[push_send_range]].
+@inline
+pub fn std.sys.Uring.push_send_gso(
+    mut u: std.sys.Uring,
+    fd: std.sys.NativeSocketFd,
+    move tx: std.bytes.Bytes,
+    from: u64,
+    len: u64,
+    gso_size: u16,
+    user_data: u64,
+) -> std.sys.UringSendPush needs { std.sys.Net } {
+    if gso_size == 0u16 {
+        return u.push_send_range(fd, move tx, from, len, user_data)
+    }
+    if len == 0u64 || from >= tx.len() || len > tx.len() - from {
+        return std.sys.UringSendPush.Empty { buf: move tx }
+    }
+    if u.fd < 0 || (user_data & URING_TAG_MASK) != 0u64 || u.scratch_page == 0u64 || u.scratch_page == std.rt.MAP_FAILED {
+        return std.sys.UringSendPush.Full { buf: move tx }
+    }
+    let next_fits: bool = if u.sends.free.len() > 0u64 {
+        u.sends.free[u.sends.free.len() - 1u64].to_u64() < URING_SCRATCH_SENDMSG_SLOTS
+    } else {
+        u.sends.bufs.len() < URING_SCRATCH_SENDMSG_SLOTS
+    };
+    if !next_fits {
+        return std.sys.UringSendPush.Full { buf: move tx }
+    }
+    let raw: i32 = uring_check_native(fd);
+    if raw < 0 { return std.sys.UringSendPush.Full { buf: move tx } }
+    let sqe: u64 = u.next_sqe();
+    if sqe == 0u64 { return std.sys.UringSendPush.Full { buf: move tx } }
+    let (slot, ptr, max_n): (u32, u64, u32) = u.sends.insert(move tx, from, user_data);
+    let req_n: u32 = if len > 0x7fff_ffffu64 { 0x7fff_ffffu32 } else { len.to_u32() };
+    let n: u32 = if req_n < max_n { req_n } else { max_n };
+    let meta: u64 = u.scratch_page + URING_SCRATCH_SENDMSG_OFF + slot.to_u64() * URING_SCRATCH_SENDMSG_STRIDE;
+    // struct msghdr (56 B) at meta + 0
+    uring_store_u64(meta, 0u64, 0u64);
+    uring_store_u64(meta, 8u64, 0u64);
+    uring_store_u64(meta, 16u64, meta + 56u64);
+    uring_store_u64(meta, 24u64, 1u64);
+    uring_store_u64(meta, 32u64, meta + 72u64);
+    uring_store_u64(meta, 40u64, 24u64);
+    uring_store_u64(meta, 48u64, 0u64);
+    // struct iovec (16 B) at meta + 56
+    uring_store_u64(meta, 56u64, ptr);
+    uring_store_u64(meta, 64u64, n.to_u64());
+    // struct cmsghdr (24 B) at meta + 72: cmsg_len=18, SOL_UDP=17, UDP_SEGMENT=103, gso_size: u16
+    uring_store_u64(meta, 72u64, 18u64);
+    uring_store_u32(meta, 80u64, URING_SOL_UDP);
+    uring_store_u32(meta, 84u64, URING_UDP_SEGMENT);
+    uring_store_u64(meta, 88u64, gso_size.to_u64());
+    uring_store_u8(sqe, 0u64, URING_OP_SENDMSG);
+    uring_store_u32(sqe, 4u64, raw.to_u32());
+    uring_store_u64(sqe, 16u64, meta);
+    uring_store_u32(sqe, 24u64, 1u32);
+    uring_store_u32(sqe, 28u64, std.os.MSG_NOSIGNAL.to_u32());
+    uring_store_u64(sqe, 32u64, URING_SEND_UD_BIT | slot.to_u64());
+    std.sys.UringSendPush.Queued
+}
+
+/// Moves `tx` into the ring and queues `IORING_OP_SENDMSG` (`MSG_NOSIGNAL`) over
+/// `tx[from..from + len]` addressed to `addr` (`AF_INET` or `AF_INET6`), storing the per-slot
+/// `msghdr`, `iovec`, and `sockaddr` in `scratch_page`. Enables zero-`sendmmsg` unconnected UDP
+/// transmits batched into the same `io_uring_enter` as multishot receives and deadline waits.
+@inline
+pub fn std.sys.Uring.push_send_to(
+    mut u: std.sys.Uring,
+    fd: std.sys.NativeSocketFd,
+    addr: std.sys.SocketAddr,
+    move tx: std.bytes.Bytes,
+    from: u64,
+    len: u64,
+    user_data: u64,
+) -> std.sys.UringSendPush needs { std.sys.Net } {
+    if len == 0u64 || from >= tx.len() || len > tx.len() - from {
+        return std.sys.UringSendPush.Empty { buf: move tx }
+    }
+    if u.fd < 0 || (user_data & URING_TAG_MASK) != 0u64 || u.scratch_page == 0u64 || u.scratch_page == std.rt.MAP_FAILED {
+        return std.sys.UringSendPush.Full { buf: move tx }
+    }
+    let next_fits: bool = if u.sends.free.len() > 0u64 {
+        u.sends.free[u.sends.free.len() - 1u64].to_u64() < URING_SCRATCH_SENDMSG_SLOTS
+    } else {
+        u.sends.bufs.len() < URING_SCRATCH_SENDMSG_SLOTS
+    };
+    if !next_fits {
+        return std.sys.UringSendPush.Full { buf: move tx }
+    }
+    let raw: i32 = uring_check_native(fd);
+    if raw < 0 { return std.sys.UringSendPush.Full { buf: move tx } }
+    let sqe: u64 = u.next_sqe();
+    if sqe == 0u64 { return std.sys.UringSendPush.Full { buf: move tx } }
+    let (slot, ptr, max_n): (u32, u64, u32) = u.sends.insert(move tx, from, user_data);
+    let req_n: u32 = if len > 0x7fff_ffffu64 { 0x7fff_ffffu32 } else { len.to_u32() };
+    let n: u32 = if req_n < max_n { req_n } else { max_n };
+    let meta: u64 = u.scratch_page + URING_SCRATCH_SENDMSG_OFF + slot.to_u64() * URING_SCRATCH_SENDMSG_STRIDE;
+    let namelen: u64 = match addr {
+        .V4 { ip, port } => {
+            uring_store_u16(meta, 72u64, URING_AF_INET_LINUX);
+            uring_store_u16(meta, 74u64, std.os.htons(port));
+            uring_store_u32(meta, 76u64, std.os.htonl(ip.bits()));
+            uring_store_u64(meta, 80u64, 0u64);
+            16u64
+        },
+        .V6 { ip, port, scope_id } => {
+            uring_store_u16(meta, 72u64, URING_AF_INET6_LINUX);
+            uring_store_u16(meta, 74u64, std.os.htons(port));
+            uring_store_u32(meta, 76u64, 0u32);
+            let oct: [u8; 16] = ip.octets();
+            for i: u64 in 0u64..16u64 {
+                uring_store_u8(meta, 80u64 + i, oct[i]);
+            }
+            uring_store_u32(meta, 96u64, scope_id);
+            28u64
+        },
+    };
+    // struct msghdr (56 B) at meta + 0
+    uring_store_u64(meta, 0u64, meta + 72u64);
+    uring_store_u64(meta, 8u64, namelen);
+    uring_store_u64(meta, 16u64, meta + 56u64);
+    uring_store_u64(meta, 24u64, 1u64);
+    uring_store_u64(meta, 32u64, 0u64);
+    uring_store_u64(meta, 40u64, 0u64);
+    uring_store_u64(meta, 48u64, 0u64);
+    // struct iovec (16 B) at meta + 56
+    uring_store_u64(meta, 56u64, ptr);
+    uring_store_u64(meta, 64u64, n.to_u64());
+    uring_store_u8(sqe, 0u64, URING_OP_SENDMSG);
+    uring_store_u32(sqe, 4u64, raw.to_u32());
+    uring_store_u64(sqe, 16u64, meta);
+    uring_store_u32(sqe, 24u64, 1u32);
     uring_store_u32(sqe, 28u64, std.os.MSG_NOSIGNAL.to_u32());
     uring_store_u64(sqe, 32u64, URING_SEND_UD_BIT | slot.to_u64());
     std.sys.UringSendPush.Queued
@@ -1675,20 +1890,26 @@ priv fn uring_select_wait_slice_ns(pool_slice: u64, cancel_slice: u64) -> u64 {
 }
 
 @overflow(wrap)
-priv fn std.sys.Uring.enter_once(mut u: std.sys.Uring, to_submit: u32, min_complete: u32, flags: u32, slice_ns: u64) -> (i32, u32) {
+priv fn std.sys.Uring.enter_once_min(mut u: std.sys.Uring, to_submit: u32, min_complete: u32, flags: u32, slice_ns: u64, min_wait_us: u32) -> (i32, u32) {
     if !std.os.linux() { return (-std.os.EBADF, 0u32) }
-    let use_ext: bool = slice_ns > 0u64 && u.scratch_page != 0u64 && u.scratch_page != std.rt.MAP_FAILED;
+    let use_ext: bool = (slice_ns > 0u64 || min_wait_us > 0u32) && u.scratch_page != 0u64 && u.scratch_page != std.rt.MAP_FAILED;
     let enter_flags: u32 = if use_ext { flags | URING_ENTER_EXT_ARG } else { flags };
     let arg_addr: u64 = 0u64;
     let arg_sz: u64 = 0u64;
     if use_ext {
         let arg: u64 = u.scratch_page + URING_SCRATCH_EXT_ARG_OFF;
         let ts: u64 = u.scratch_page + URING_SCRATCH_EXT_TS_OFF;
-        uring_store_u64(ts, 0u64, slice_ns / 1_000_000_000u64);
-        uring_store_u64(ts, 8u64, slice_ns % 1_000_000_000u64);
+        let ts_ptr: u64 = if slice_ns > 0u64 {
+            uring_store_u64(ts, 0u64, slice_ns / 1_000_000_000u64);
+            uring_store_u64(ts, 8u64, slice_ns % 1_000_000_000u64);
+            ts
+        } else {
+            0u64
+        };
         uring_store_u64(arg, 0u64, 0u64);
-        uring_store_u64(arg, 8u64, 0u64);
-        uring_store_u64(arg, 16u64, ts);
+        uring_store_u32(arg, 8u64, 0u32);
+        uring_store_u32(arg, 12u64, min_wait_us);
+        uring_store_u64(arg, 16u64, ts_ptr);
         arg_addr = arg;
         arg_sz = URING_GETEVENTS_ARG_BYTES;
     }
@@ -1707,6 +1928,12 @@ priv fn std.sys.Uring.enter_once(mut u: std.sys.Uring, to_submit: u32, min_compl
     u.sq_head_cached = head;
     u.sq_pending = u.sq_tail_local - head;
     (got, consumed)
+}
+
+@inline
+@overflow(wrap)
+priv fn std.sys.Uring.enter_once(mut u: std.sys.Uring, to_submit: u32, min_complete: u32, flags: u32, slice_ns: u64) -> (i32, u32) {
+    u.enter_once_min(to_submit, min_complete, flags, slice_ns, 0u32)
 }
 
 @overflow(wrap)
@@ -1933,6 +2160,38 @@ pub fn std.sys.Uring.submit_and_wait_timeout(mut u: std.sys.Uring, min_complete:
     if got == -URING_LINUX_ETIME { 0i32 } else { got }
 }
 
+/// Kernel-assisted batched wait using Linux 6.12+ `IORING_FEAT_MIN_TIMEOUT` (`min_wait_usec`):
+/// sleeps up to `timeout_ns`, and once the first CQE arrives waits up to `min_wait_us` microseconds
+/// to collect `min_base + batch_extra` CQEs in one syscall and one context switch. Cleanly falls
+/// back to `min_complete = min_base` with `min_wait_usec = 0` on kernels without `MIN_TIMEOUT`.
+@overflow(wrap)
+pub fn std.sys.Uring.submit_and_wait_batch(
+    mut u: std.sys.Uring,
+    min_base: u32,
+    batch_extra: u32,
+    timeout_ns: u64,
+    min_wait_us: u32,
+) -> i32 {
+    if !std.os.linux() || u.fd < 0 { return -std.os.EBADF }
+    std.rt.atomic_store_at<u32>(u.cq_head_ptr, u.cq_head_local, std.sync.Ordering.Release);
+    u.publish_pbuf();
+    let to_submit: u32 = u.sq_pending;
+    if to_submit > 0u32 {
+        std.rt.atomic_store_at<u32>(u.sq_tail_ptr, u.sq_tail_local, std.sync.Ordering.Release);
+    }
+    let use_batch: bool = u.has_min_timeout && min_wait_us > 0u32 && batch_extra > 0u32 && timeout_ns >= 1000u64;
+    let eff_min: u32 = if use_batch { min_base + batch_extra } else { min_base };
+    let eff_wait_us: u32 = if use_batch {
+        let cap_us: u64 = timeout_ns / 1000u64;
+        if min_wait_us.to_u64() > cap_us { cap_us.to_u32() } else { min_wait_us }
+    } else {
+        0u32
+    };
+    let (got, _): (i32, u32) = u.enter_once_min(to_submit, eff_min, URING_ENTER_GETEVENTS, timeout_ns, eff_wait_us);
+    u.cq_tail_cached = std.rt.atomic_load_at<u32>(u.cq_tail_ptr, std.sync.Ordering.Acquire);
+    if got == -URING_LINUX_ETIME { 0i32 } else { got }
+}
+
 @inline
 @overflow(wrap)
 pub fn std.sys.Uring.pop_cqe(mut u: std.sys.Uring) -> std.sys.UringCqe {
@@ -2022,7 +2281,50 @@ pub fn std.sys.Uring.buf_view(u: std.sys.Uring, bid: u16, len: u32) -> [u8] {
     uring_pbuf_slice(u, src_addr, n)
 }
 
+/// Zero-copy slice view of the datagram payload delivered by [[std.sys.Uring.push_recvmsg_mshot]]
+/// in provided buffer `bid` (`cqe.res` total bytes including the 16 B `io_uring_recvmsg_out` header
+/// and 28 B `sockaddr` slot).
+@inline
+pub fn std.sys.Uring.recvmsg_payload(u: std.sys.Uring, bid: u16, cqe_res: u32) -> [u8] {
+    if u.fd < 0 || u.pbuf_pool == 0u64 || bid.to_u32() >= u.pbuf_count { return b"" }
+    let total: u64 = if cqe_res > u.pbuf_size { u.pbuf_size.to_u64() } else { cqe_res.to_u64() };
+    if total <= std.sys.URING_RECVMSG_PAYLOAD_OFF { return b"" }
+    let base: u64 = u.pbuf_pool + bid.to_u64() * u.pbuf_size.to_u64();
+    let plen: u64 = std.sys.uring_load_u32(base, 8u64).to_u64();
+    let avail: u64 = total - std.sys.URING_RECVMSG_PAYLOAD_OFF;
+    let n: u64 = if plen < avail { plen } else { avail };
+    if n == 0u64 { return b"" }
+    uring_pbuf_slice(u, base + std.sys.URING_RECVMSG_PAYLOAD_OFF, n)
+}
+
 namespace std.sys;
+
+/// Decodes the `AF_INET` or `AF_INET6` sender address delivered by [[std.sys.Uring.push_recvmsg_mshot]]
+/// in provided buffer `bid`.
+@inline
+pub fn std.sys.Uring.recvmsg_peer(u: std.sys.Uring, bid: u16, cqe_res: u32) -> std.Option<std.sys.SocketAddr> {
+    if u.fd < 0 || u.pbuf_pool == 0u64 || bid.to_u32() >= u.pbuf_count { return std.Option.None }
+    let total: u64 = if cqe_res > u.pbuf_size { u.pbuf_size.to_u64() } else { cqe_res.to_u64() };
+    if total < 32u64 { return std.Option.None }
+    let base: u64 = u.pbuf_pool + bid.to_u64() * u.pbuf_size.to_u64();
+    let namelen: u32 = uring_load_u32(base, 0u64);
+    let fam: u16 = uring_load_u16(base, 16u64);
+    if fam == URING_AF_INET_LINUX && namelen >= 16u32 {
+        let port: u16 = std.os.htons(uring_load_u16(base, 18u64));
+        let ip: u32 = std.os.htonl(uring_load_u32(base, 20u64));
+        return std.Option.Some { value: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), port) }
+    }
+    if fam == URING_AF_INET6_LINUX && namelen >= 28u32 && total >= 44u64 {
+        let port: u16 = std.os.htons(uring_load_u16(base, 18u64));
+        let oct: [u8; 16] = [0u8; 16];
+        for i: u64 in 0u64..16u64 {
+            oct[i] = uring_load_u8(base, 24u64 + i);
+        }
+        let scope_id: u32 = uring_load_u32(base, 40u64);
+        return std.Option.Some { value: std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.from_octets(oct), port, scope_id) }
+    }
+    std.Option.None
+}
 
 /// Returns provided buffer `bid` to the ring (no-op when `bid >= pbuf_count`; published on the next [[submit_and_wait]]).
 @inline
