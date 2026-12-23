@@ -8,7 +8,7 @@
 
 ---
 
-## Chronological Decision Register (`BD-01` → `BD-11`)
+## Chronological Decision Register (`BD-01` → `BD-12`)
 
 ### BD-01 — Full Protocol Rewrite in 100% Safe, Zero-Dependency Blood
 - **Decision:** Port the full `wavey-rt` protocol (`wire`, `gf256`, `fec`, `pacer`, `rtt`, `crypto`, `session`, `engine`, plus multi-core WAN harness) to Blood using **zero `std.Unsafe`** and **zero third-party packages**, declaring only 5 libc socket symbols (`setsockopt`, `connect`, `send`, `recv`, `recvfrom`) in `wavey-rt-blood/package.blood`.
@@ -89,3 +89,11 @@
 ### BD-11 — Separate Reference-Only Evidence Branch for PRs
 - **Decision:** Store this decision log, [`LAB-LOG.md`](LAB-LOG.md), and all 7 verbatim JSON datasets on dedicated reference branch `evidence/wavey-rt-lab-2026-12-23` in `wavey-ai/blood` (Markdown + JSON only; zero `.html`) and link to it from PRs `#1` and `#2` (and upstream issues `#1131` and `#1132`) without adding benchmark artifacts to either proposed merge diff.
 - **Rationale:** Keeps PR diffs surgical and reviewable (`std/sys/uring*` only in `#1`; `std/os/net*` only in `#2`) while preserving full, immutable empirical provenance for reviewers.
+
+### BD-12 — Independent Audit: `UdpBatch` Reuse Bugfix, `uring` Indent, C Reproducer & Noise Discipline
+- **Review findings addressed (`wavey-ai/blood@dev` commit `23c0bb6`):**
+  1. **`UdpBatch` Linux send-then-recv reuse bug:** `send_connected` and `send_to_all` shrank `iov_len` (and cleared `msg_name` in `send_connected`) on slots `0..n` without updating `b.last_rx`, so reusing one `UdpBatch` to send then receive would silently truncate incoming datagrams on slots `last_rx..n` and break `peer()` on unconnected sockets. Fixed by updating `if n > b.last_rx { b.last_rx = n }` before `sendmmsg` in both send methods (and resetting `b.last_rx = 0` after the `recv` reset loop), plus adding same-batch `send_connected -> recv(false)` and `send_to_all -> recv(false)` regression tests in `std/os/net_tests.blood`. (Did not affect our lab runs because `wan_lab.blood` used separate RX and TX batches.)
+  2. **`std/sys/uring.blood` whitespace:** Fixed 4-space mis-indentation on `let reg_ok`.
+  3. **Precision on `#1131`:** Narrowed wording from generic "Linux 6.8" to **Ubuntu 24.04's `6.8.0-155-generic` kernel**, clarified `15 existing + 1 new = 16/16` `uring_tests`, and attached the exact `liburing` C reproducer + verbatim `EINVAL` output.
+  4. **Statistical discipline on `#1132`:** Separated the rock-solid **9/9 monotonic non-GSO TX drop (`+40.3% → +3.3%`, 13–66 pts on every case; plus 6/6 1-hop non-GSO RX drops of 11–26 pts)** from single-run session-to-session noise (unchanged Rust shifted `-4.1%` mean / `4.9%` stdev across separate Iter 3 vs Iter 4 sessions; multi-core GSO drifted `+1.6% → +4.4%`; single-stream GSO `-3.2%` was carried by 1 of 3 cases with 1 dropped frame; `8A` p99 was 1 run where Rust also shifted `2.22 → 0.96 ms`).
+  5. **JSON metadata note:** Kept `results-iter4-hw-fixes-extreme.json` verbatim; documented that its internal `"tag"` string still reads `"iter3-extreme-stress"` from the script template while its timestamp and node IPs (`172.236.22.11`) are Iteration 4.
