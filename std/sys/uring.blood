@@ -52,6 +52,7 @@ priv const URING_SETUP_SINGLE_ISSUER: u32 = 0x1000u32;
 priv const URING_SETUP_DEFER_TASKRUN: u32 = 0x2000u32;
 priv const URING_FEAT_SINGLE_MMAP: u32 = 0x1u32;
 priv const URING_FEAT_EXT_ARG: u32 = 0x100u32;
+priv const URING_FEAT_CQE_SKIP: u32 = 0x800u32;
 priv const URING_SQ_CQ_OVERFLOW: u32 = 0x2u32;
 priv const URING_SQ_TASKRUN: u32 = 0x4u32;
 
@@ -63,6 +64,7 @@ priv const URING_SCRATCH_EXT_TS_OFF: u64 = 544u64;
 // Linux `ETIME` / `ECANCELED`, kept numeric so this file compiles on macOS and Windows.
 priv const URING_LINUX_ETIME: i32 = 62i32;
 priv const URING_LINUX_ECANCELED: i32 = 125i32;
+priv const URING_REG_PROBE: u32 = 8u32;
 priv const URING_REG_PBUF_RING: u32 = 22u32;
 priv const URING_UNREG_PBUF_RING: u32 = 23u32;
 priv const URING_REG_SYNC_CANCEL: u32 = 24u32;
@@ -83,8 +85,11 @@ priv const URING_SHUT_RD: i32 = 0i32;
 priv const URING_SHUT_RDWR: i32 = 2i32;
 priv const URING_OP_SEND: u8 = 26u8;
 priv const URING_OP_RECV: u8 = 27u8;
+priv const URING_OP_PROVIDE_BUFFERS: u8 = 31u8;
 
+priv const URING_IOSQE_IO_LINK: u8 = 0x4u8;
 priv const URING_IOSQE_BUFFER_SELECT: u8 = 0x20u8;
+priv const URING_IOSQE_CQE_SKIP_SUCCESS: u8 = 0x40u8;
 priv const URING_RECV_MULTISHOT: u16 = 0x2u16;
 
 pub const std.sys.URING_CQE_F_BUFFER: u32 = 0x1u32;
@@ -100,6 +105,7 @@ priv const URING_RECV_UD_BIT: u64 = 0x2000_0000_0000_0000u64;
 priv const URING_TAG_MASK: u64 = 0xe000_0000_0000_0000u64;
 priv const URING_INTERNAL_WAKE_TAG: u64 = 0xc000_0000_0000_0000u64;
 priv const URING_INTERNAL_CANCEL_UD: u64 = 0xe000_0000_0000_0000u64;
+priv const URING_INTERNAL_PBUF_UD: u64 = 0xe000_0000_0000_0001u64;
 priv const URING_MAX_SEND_SLOTS: u64 = 65_536u64;
 priv const URING_CLOSE_CANCEL_RETRIES: u32 = 16u32;
 priv const URING_CLOSE_NO_PROGRESS_MAX: u32 = 64u32;
@@ -465,6 +471,7 @@ pub linear struct std.sys.Uring {
     priv sq_tail_local: u32 = 0,
     priv sq_head_cached: u32 = 0,
     priv sq_pending: u32 = 0,
+    priv internal_sq_pending: u32 = 0,
     priv cq_head_ptr: u64 = 0,
     priv cq_tail_ptr: u64 = 0,
     priv cq_mask: u32 = 0,
@@ -482,6 +489,10 @@ pub linear struct std.sys.Uring {
     priv ts_scratch: u64 = 0,
     priv ts_scratch_sz: u64 = 0,
     priv pbuf_registered: bool = false,
+    priv pbuf_classic: bool = false,
+    priv pbuf_classic_needs_init: bool = false,
+    priv pbuf_cqe_skip: bool = false,
+    priv pbuf_classic_recycled: std.Vec<u16> = std.Vec.new<u16>(),
     priv defer_taskrun: bool = false,
     priv has_submitted: bool = false,
     priv accept_uds: std.Vec<u64> = std.Vec.new<u64>(),
@@ -679,7 +690,7 @@ priv fn uring_open_with_entries(listener: std.sys.NativeSocketFd, requested_sq: 
     uring_store_u32(reg, 8u64, URING_PBUF_COUNT);
     uring_store_u16(reg, 12u64, URING_BGID);
     uring_store_u16(reg, 14u64, 0u16);
-    let reg_ok: bool = provide { UringSys } {
+        let reg_ok: bool = provide { UringSys } {
         try {
             let _ = UringSys.reg(URING_SYS_REGISTER, fd.to_u32(), URING_REG_PBUF_RING, reg, 1u32)?;
             true
@@ -687,23 +698,54 @@ priv fn uring_open_with_entries(listener: std.sys.NativeSocketFd, requested_sq: 
             std.os.Errno { .. } => false,
         }
     };
-    if !reg_ok {
+    if reg_ok {
+        u.pbuf_registered = true;
+        for i: u32 in 0u32..URING_PBUF_COUNT {
+            let e: u64 = pbuf_ring + i.to_u64() * 16u64;
+            uring_store_u64(e, 0u64, pbuf_pool + i.to_u64() * URING_PBUF_SIZE.to_u64());
+            uring_store_u32(e, 8u64, URING_PBUF_SIZE);
+            uring_store_u16(e, 12u64, i.to_u16());
+            uring_store_u16(e, 14u64, 0u16);
+        }
+        u.pbuf_bid0 = 0u16;
+        u.pbuf_tail_local = URING_PBUF_COUNT;
+        u.pbuf_dirty = true;
+        std.rt.atomic_store_at<u32>(u.cq_head_ptr, u.cq_head_local, std.sync.Ordering.Release);
+        u.publish_pbuf();
+        return std.Option.Some { value: move u }
+    }
+
+    // Fallback for Linux kernels where `IORING_REGISTER_PBUF_RING` returns `EINVAL` (e.g.,
+    // Ubuntu 24.04 `6.8.0-155-generic`, where even `liburing`'s `io_uring_setup_buf_ring` fails
+    // with `EINVAL` while `IORING_OP_PROVIDE_BUFFERS` + `IORING_RECV_MULTISHOT` work natively).
+    // Probe `IORING_OP_PROVIDE_BUFFERS` via `IORING_REGISTER_PROBE` so `open()` consumes zero SQEs
+    // (`sq_head == 0, sq_tail == 0, has_submitted == false`) and arm the 128-buffer pool lazily on
+    // the first `push_recv_mshot`.
+    let probe: u64 = scratch + 256u64;
+    uring_zero_page(probe, 288u64);
+    let probe_ok: bool = provide { UringSys } {
+        try {
+            let _ = UringSys.reg(URING_SYS_REGISTER, fd.to_u32(), URING_REG_PROBE, probe, 32u32)?;
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    };
+    let classic_ok: bool = if probe_ok {
+        let last_op: u8 = uring_load_u8(probe, 0u64);
+        // `ops[31]` sits at offset `16 + 31 * 8 = 264`; `flags` (bit 0 = IO_URING_OP_SUPPORTED) is at +2.
+        last_op >= URING_OP_PROVIDE_BUFFERS && (uring_load_u8(probe, 266u64) & 1u8) != 0u8
+    } else {
+        false
+    };
+    if !classic_ok {
         std.sys.Uring.close(move u);
         return std.Option.None
     }
-    u.pbuf_registered = true;
-    for i: u32 in 0u32..URING_PBUF_COUNT {
-        let e: u64 = pbuf_ring + i.to_u64() * 16u64;
-        uring_store_u64(e, 0u64, pbuf_pool + i.to_u64() * URING_PBUF_SIZE.to_u64());
-        uring_store_u32(e, 8u64, URING_PBUF_SIZE);
-        uring_store_u16(e, 12u64, i.to_u16());
-        uring_store_u16(e, 14u64, 0u16);
-    }
-    u.pbuf_bid0 = 0u16;
-    u.pbuf_tail_local = URING_PBUF_COUNT;
-    u.pbuf_dirty = true;
-    std.rt.atomic_store_at<u32>(u.cq_head_ptr, u.cq_head_local, std.sync.Ordering.Release);
-    u.publish_pbuf();
+    u.pbuf_classic = true;
+    u.pbuf_classic_needs_init = true;
+    u.pbuf_cqe_skip = (features & URING_FEAT_CQE_SKIP) != 0u32;
+    u.pbuf_dirty = false;
     std.Option.Some { value: move u }
 }
 
@@ -778,6 +820,8 @@ priv fn std.sys.Uring.drain_close_cqes(mut u: std.sys.Uring, mut cancel_inflight
         let tag: u64 = ud & URING_TAG_MASK;
         if ud == URING_INTERNAL_CANCEL_UD {
             cancel_inflight = false;
+        } else if ud == URING_INTERNAL_PBUF_UD {
+            ()
         } else if tag == URING_INTERNAL_WAKE_TAG {
             let _ = u.on_internal_wake_cqe(ud, res, flags);
         } else if tag == URING_SEND_UD_BIT && terminal {
@@ -809,7 +853,7 @@ priv fn std.sys.Uring.count_unsubmitted_tracked(u: std.sys.Uring) -> u32 {
         let sqe: u64 = u.sqes + (head & u.sq_mask).to_u64() * 64u64;
         let ud: u64 = uring_load_u64(sqe, 32u64);
         let tag: u64 = ud & URING_TAG_MASK;
-        if ud != URING_INTERNAL_CANCEL_UD
+        if ud != URING_INTERNAL_CANCEL_UD && ud != URING_INTERNAL_PBUF_UD
             && (tag == URING_SEND_UD_BIT || tag == URING_RECV_UD_BIT || tag == URING_ACCEPT_UD_BIT) {
             n += 1u32;
         }
@@ -884,7 +928,9 @@ priv fn uring_retire_unsubmitted_sqes(mut u: std.sys.Uring) {
         let sqe: u64 = u.sqes + (head & u.sq_mask).to_u64() * 64u64;
         let ud: u64 = uring_load_u64(sqe, 32u64);
         let tag: u64 = ud & URING_TAG_MASK;
-        if ud != URING_INTERNAL_CANCEL_UD {
+        if ud == URING_INTERNAL_PBUF_UD {
+            if u.internal_sq_pending > 0u32 { u.internal_sq_pending -= 1u32 }
+        } else if ud != URING_INTERNAL_CANCEL_UD {
             if tag == URING_INTERNAL_WAKE_TAG {
                 if (ud & std.sys.URING_USER_DATA_MAX) == u.cancel_poll_gen {
                     u.cancel_poll_armed = false;
@@ -904,6 +950,7 @@ priv fn uring_retire_unsubmitted_sqes(mut u: std.sys.Uring) {
     if u.sq_tail_local != start_head || u.sq_pending != 0u32 {
         u.sq_tail_local = start_head;
         u.sq_pending = 0u32;
+        u.internal_sq_pending = 0u32;
         if u.sq_tail_ptr != 0u64 {
             std.rt.atomic_store_at<u32>(u.sq_tail_ptr, start_head, std.sync.Ordering.Release);
         }
@@ -1218,7 +1265,44 @@ pub fn std.sys.Uring.tune_tcp(u: std.sys.Uring, fd: std.sys.NativeSocketFd) need
 @inline
 @overflow(wrap)
 priv fn std.sys.Uring.publish_pbuf(mut u: std.sys.Uring) {
-    if u.fd < 0 || !u.pbuf_dirty || u.pbuf_ring == 0u64 { return }
+    if u.fd < 0 || !u.pbuf_dirty { return }
+    if u.pbuf_classic {
+        let sqe_flags: u8 = if u.pbuf_cqe_skip { URING_IOSQE_CQE_SKIP_SUCCESS } else { 0u8 };
+        let rem: u64 = u.pbuf_classic_recycled.len();
+        let kept: u64 = 0u64;
+        let idx: u64 = 0u64;
+        while idx < rem {
+            let start_bid: u16 = u.pbuf_classic_recycled[idx];
+            let run: u32 = 1u32;
+            while idx + run.to_u64() < rem
+                && u.pbuf_classic_recycled[idx + run.to_u64()].to_u32() == start_bid.to_u32() + run {
+                run += 1u32;
+            }
+            let sqe: u64 = u.next_sqe();
+            if sqe == 0u64 {
+                // SQ temporarily full: retain remaining bids for the next submit.
+                while idx < rem {
+                    u.pbuf_classic_recycled[kept] = u.pbuf_classic_recycled[idx];
+                    kept += 1u64;
+                    idx += 1u64;
+                }
+                break
+            }
+            uring_store_u8(sqe, 0u64, URING_OP_PROVIDE_BUFFERS);
+            uring_store_u8(sqe, 1u64, sqe_flags);
+            uring_store_u32(sqe, 4u64, run);
+            uring_store_u64(sqe, 8u64, start_bid.to_u64());
+            uring_store_u64(sqe, 16u64, u.pbuf_pool + start_bid.to_u64() * URING_PBUF_SIZE.to_u64());
+            uring_store_u32(sqe, 24u64, URING_PBUF_SIZE);
+            uring_store_u64(sqe, 32u64, URING_INTERNAL_PBUF_UD);
+            uring_store_u16(sqe, 40u64, URING_BGID);
+            idx += run.to_u64();
+        }
+        u.pbuf_classic_recycled.truncate(kept);
+        u.pbuf_dirty = kept > 0u64;
+        return
+    }
+    if u.pbuf_ring == 0u64 { return }
     // `pbuf_ring + 12` holds `bufs[0].bid` (u16, low) and `tail` (u16, high); a single 32-bit
     // Release store at 4-byte-aligned offset 12 publishes `tail` atomically on all architectures.
     let packed: u32 = u.pbuf_bid0.to_u32() | ((u.pbuf_tail_local & 0xffffu32) << 16u32);
@@ -1310,10 +1394,33 @@ pub fn std.sys.Uring.push_poll_wake(mut u: std.sys.Uring, w: std.sys.UringWake, 
 /// Queues multishot `IORING_OP_RECV` with buffer selection. The caller must keep the underlying
 /// socket open until its terminal (`!MORE`) CQE arrives (or [[std.sys.Uring.close]]).
 @inline
+@overflow(wrap)
 pub fn std.sys.Uring.push_recv_mshot(mut u: std.sys.Uring, fd: std.sys.NativeSocketFd, user_data: u64) -> bool needs { std.sys.Net } {
     if u.fd < 0 || (user_data & URING_TAG_MASK) != 0u64 { return false }
     let raw: i32 = uring_check_native(fd);
     if raw < 0 { return false }
+    if u.pbuf_classic_needs_init {
+        // Reserve room for both the linked `IORING_OP_PROVIDE_BUFFERS` and the `RECV` SQE atomically.
+        if u.sq_entries < 2u32 { return false }
+        let used: u32 = u.sq_tail_local - u.sq_head_cached;
+        if used + 2u32 > u.sq_entries {
+            u.sq_head_cached = std.rt.atomic_load_at<u32>(u.sq_head_ptr, std.sync.Ordering.Acquire);
+            if (u.sq_tail_local - u.sq_head_cached) + 2u32 > u.sq_entries { return false }
+        }
+        let psqe: u64 = u.next_sqe();
+        if psqe == 0u64 { return false }
+        let pflags: u8 = URING_IOSQE_IO_LINK | (if u.pbuf_cqe_skip { URING_IOSQE_CQE_SKIP_SUCCESS } else { 0u8 });
+        uring_store_u8(psqe, 0u64, URING_OP_PROVIDE_BUFFERS);
+        uring_store_u8(psqe, 1u64, pflags);
+        uring_store_u32(psqe, 4u64, URING_PBUF_COUNT);
+        uring_store_u64(psqe, 8u64, 0u64);
+        uring_store_u64(psqe, 16u64, u.pbuf_pool);
+        uring_store_u32(psqe, 24u64, URING_PBUF_SIZE);
+        uring_store_u64(psqe, 32u64, URING_INTERNAL_PBUF_UD);
+        uring_store_u16(psqe, 40u64, URING_BGID);
+        u.internal_sq_pending += 1u32;
+        u.pbuf_classic_needs_init = false;
+    }
     let sqe: u64 = u.next_sqe();
     if sqe == 0u64 { return false }
     uring_store_u8(sqe, 0u64, URING_OP_RECV);
@@ -1434,7 +1541,9 @@ pub fn std.sys.Uring.push_timeout(mut u: std.sys.Uring, delay_ns: u64, user_data
 }
 
 @inline
-pub fn std.sys.Uring.sq_pending_count(u: std.sys.Uring) -> u32 { u.sq_pending }
+pub fn std.sys.Uring.sq_pending_count(u: std.sys.Uring) -> u32 {
+    if u.sq_pending > u.internal_sq_pending { u.sq_pending - u.internal_sq_pending } else { 0u32 }
+}
 
 /// Number of ring-owned `SEND` buffers still awaiting their completion CQE.
 @inline
@@ -1655,6 +1764,7 @@ priv fn std.sys.Uring.enter_once(mut u: std.sys.Uring, to_submit: u32, min_compl
     }
     u.sq_head_cached = head;
     u.sq_pending = u.sq_tail_local - head;
+    if u.sq_pending < u.internal_sq_pending { u.internal_sq_pending = u.sq_pending }
     (got, consumed)
 }
 
@@ -1877,7 +1987,7 @@ pub fn std.sys.Uring.pop_cqe(mut u: std.sys.Uring) -> std.sys.UringCqe {
         let res: i32 = uring_load_u32(cqe, 8u64).to_i32();
         let flags: u32 = uring_load_u32(cqe, 12u64);
         u.cq_head_local += 1u32;
-        if ud == URING_INTERNAL_CANCEL_UD { continue }
+        if ud == URING_INTERNAL_CANCEL_UD || ud == URING_INTERNAL_PBUF_UD { continue }
         let tag: u64 = ud & URING_TAG_MASK;
         if tag == URING_INTERNAL_WAKE_TAG {
             let _ = u.on_internal_wake_cqe(ud, res, flags);
@@ -1935,7 +2045,13 @@ namespace std.sys;
 @inline
 @overflow(wrap)
 pub fn std.sys.Uring.recycle_buf(mut u: std.sys.Uring, bid: u16) {
-    if u.fd < 0 || u.pbuf_ring == 0u64 || bid.to_u32() >= URING_PBUF_COUNT { return }
+    if u.fd < 0 || bid.to_u32() >= URING_PBUF_COUNT { return }
+    if u.pbuf_classic {
+        u.pbuf_classic_recycled.push(bid);
+        u.pbuf_dirty = true;
+        return
+    }
+    if u.pbuf_ring == 0u64 { return }
     let idx: u32 = u.pbuf_tail_local & URING_PBUF_MASK;
     let e: u64 = u.pbuf_ring + idx.to_u64() * 16u64;
     uring_store_u64(e, 0u64, u.pbuf_pool + bid.to_u64() * URING_PBUF_SIZE.to_u64());
