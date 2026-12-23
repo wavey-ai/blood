@@ -1422,3 +1422,92 @@ test "Uring: scope cancellation wakes submit_and_wait promptly (trackable and EX
 
     assert ut_peek_low_fd() == low_before;
 }
+
+test "Uring: multishot UDP recv and buffer recycling across >128 datagrams (works on both PBUF_RING and classic PROVIDE_BUFFERS fallback)" {
+    if !std.os.linux() { return }
+    if !ut_uring_available() { return }
+    provide { std.sys.Net.Live, std.os.Libc } {
+        let rx_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?;
+        defer { std.sys.Net.close(move rx_fd) ?? () };
+        let port: u16 = std.sys.Net.local_port(rx_fd)?;
+        let tx_fd: std.os.Fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?;
+        defer { std.sys.Net.close(move tx_fd) ?? () };
+        std.os.connect_fd(tx_fd, std.sys.SocketAddr.localhost(port))?;
+
+        let rx_nat: std.sys.NativeSocketFd = match std.sys.Net.native_fd(rx_fd) {
+            .Some { value: n } => n,
+            .None => { assert false; return },
+        };
+        let tx_nat: std.sys.NativeSocketFd = match std.sys.Net.native_fd(tx_fd) {
+            .Some { value: n } => n,
+            .None => { assert false; return },
+        };
+        let ring: std.sys.Uring = match std.sys.Uring.open(rx_nat) {
+            .Some { value: u } => u,
+            .None => { assert false; return },
+        };
+        defer { std.sys.Uring.close(move ring) };
+
+        assert ring.push_recv_mshot(rx_nat, 500u64);
+        assert ring.submit_and_wait(0u32) >= 0;
+
+        let got_count: u64 = 0u64;
+        let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64);
+        let rounds: u64 = 200u64;
+        for i: u64 in 0u64..rounds {
+            let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64);
+            msg.push_bytes(b"uring_udp01");
+            let pushed: std.sys.UringSendPush = ring.push_send(tx_nat, move msg, 0u64, 1000u64 + i);
+            match move pushed {
+                .Queued => (),
+                .Empty { buf } => { let _ = move buf; assert false },
+                .Full { buf } => { let _ = move buf; assert false },
+            }
+            let _ = ring.submit_and_wait(1u32);
+            loop {
+                let cqe: std.sys.UringCqe = ring.pop_cqe();
+                if !cqe.ok { break }
+                if cqe.has_send_buf {
+                    let _ = ring.take_send_buf();
+                } else if cqe.user_data == 500u64 {
+                    if cqe.res > 0 {
+                        let bid: u16 = ((cqe.flags >> 16u32) & 0xffffu32).to_u16();
+                        scratch.clear();
+                        ring.copy_buf_into(bid, cqe.res.to_u32(), mut scratch);
+                        assert scratch.len() == 11u64;
+                        ring.recycle_buf(bid);
+                        got_count += 1u64;
+                    }
+                    if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 {
+                        assert ring.push_recv_mshot(rx_nat, 500u64);
+                    }
+                }
+            }
+            ring.commit_cq();
+        }
+        // Drain any remaining in-flight recv completion.
+        let spins: u64 = 0u64;
+        while got_count < rounds && spins < 64u64 {
+            spins += 1u64;
+            let _ = ring.submit_and_wait(1u32);
+            loop {
+                let cqe: std.sys.UringCqe = ring.pop_cqe();
+                if !cqe.ok { break }
+                if cqe.has_send_buf {
+                    let _ = ring.take_send_buf();
+                } else if cqe.user_data == 500u64 {
+                    if cqe.res > 0 {
+                        let bid: u16 = ((cqe.flags >> 16u32) & 0xffffu32).to_u16();
+                        ring.recycle_buf(bid);
+                        got_count += 1u64;
+                    }
+                    if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 && got_count < rounds {
+                        let _ = ring.push_recv_mshot(rx_nat, 500u64);
+                    }
+                }
+            }
+            ring.commit_cq();
+        }
+        assert got_count == rounds;
+    }
+}
