@@ -127,6 +127,16 @@ pub fn std.os.sys_abi_tests.push_sendmsg_rows(mut s: str) {
         s.push("_Static_assert(CMSG_LEN(1) == 17ULL, \"CMSG_LEN(1)\");\n")
         s.push("_Static_assert(CMSG_SPACE(1) == 24ULL, \"CMSG_SPACE(1)\");\n")
         s.push("_Static_assert(MSG_CTRUNC == 8, \"MSG_CTRUNC\");\n")
+        s.push("_Static_assert(sizeof(struct iovec) == ${std.mem.size_of<UdpBatchIov>()}ULL, \"sizeof UdpBatchIov\");\n")
+        s.push("_Static_assert(_Alignof(struct iovec) == ${std.mem.align_of<UdpBatchIov>()}ULL, \"alignof UdpBatchIov\");\n")
+        s.push("_Static_assert(sizeof(struct mmsghdr) == ${std.mem.size_of<UdpBatchMmsg>()}ULL, \"sizeof UdpBatchMmsg\");\n")
+        s.push("_Static_assert(_Alignof(struct mmsghdr) == ${std.mem.align_of<UdpBatchMmsg>()}ULL, \"alignof UdpBatchMmsg\");\n")
+        s.push("_Static_assert(offsetof(struct mmsghdr, msg_hdr) == 0ULL, \"mmsghdr.msg_hdr\");\n")
+        s.push("_Static_assert(offsetof(struct mmsghdr, msg_len) == 56ULL, \"mmsghdr.msg_len\");\n")
+        s.push("_Static_assert(sizeof(struct sockaddr_storage) == ${std.mem.size_of<UdpBatchAddr>()}ULL, \"sizeof UdpBatchAddr\");\n")
+        s.push("_Static_assert(_Alignof(struct sockaddr_storage) == ${std.mem.align_of<UdpBatchAddr>()}ULL, \"alignof UdpBatchAddr\");\n")
+        s.push("_Static_assert(MSG_TRUNC == ${UDP_BATCH_MSG_TRUNC_LINUX}, \"MSG_TRUNC\");\n")
+        s.push("_Static_assert(MSG_DONTWAIT == ${UDP_BATCH_MSG_DONTWAIT_LINUX}, \"MSG_DONTWAIT\");\n")
     }
 }
 

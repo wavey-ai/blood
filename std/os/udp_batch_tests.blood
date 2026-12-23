@@ -1,0 +1,463 @@
+/// Tests for Linux batched UDP I/O in `std/os/udp_batch.blood`:
+/// - Exact 64-bit Linux `struct iovec`, `struct mmsghdr`, and `struct sockaddr_storage` layouts.
+/// - Capacity/slot clamping, `EMSGSIZE` / `EINVAL` / `false`-on-full push semantics, partial-send
+///   compaction, `last_rx` descriptor-reset invariants across send-then-recv reuse, and non-Linux
+///   `ENOSYS` contracts (run on every OS).
+/// - Live Linux loopback `sendmmsg(2)` / `recvmmsg(2)` coverage: unconnected IPv4/IPv6 with peer
+///   decoding, connected zero-addr-copy path, empty `EAGAIN -> 0`, zero-byte datagrams, `MSG_TRUNC`
+///   detection, `EBADF`/`EINVAL` error paths, `ECONNREFUSED` batch preservation on retry, and
+///   single-batch send-then-recv reuse regressions.
+namespace std.os;
+
+test "UdpBatch C ABI structs match 64-bit Linux iovec, mmsghdr, and sockaddr_storage layouts" {
+    assert std.mem.size_of<UdpBatchIov>() == 16u64
+    assert std.mem.align_of<UdpBatchIov>() == 8u64
+    assert std.mem.size_of<UdpBatchMmsg>() == 64u64
+    assert std.mem.align_of<UdpBatchMmsg>() == 8u64
+    assert std.mem.size_of<UdpBatchAddr>() == 128u64
+    assert std.mem.align_of<UdpBatchAddr>() == 8u64
+}
+
+test "UdpBatch distinguishes full (false), oversize (EMSGSIZE), and wrong mode (EINVAL)" {
+    let tiny: std.os.UdpBatch = std.os.UdpBatch.new(0u64, 0u64)
+    assert tiny.capacity() == 1u64
+    assert tiny.slot_cap() == 1u64
+    assert tiny.len() == 0u64
+    assert tiny.packet(0u64).eq(b"")
+    assert !tiny.was_truncated(0u64)
+
+    let huge: std.os.UdpBatch = std.os.UdpBatch.new(9999u64, 999_999u64)
+    assert huge.capacity() == 1024u64
+    assert huge.slot_cap() == 65_536u64
+
+    let b: std.os.UdpBatch = std.os.UdpBatch.new(2u64, 4u64)
+    let dst: std.sys.SocketAddr = std.sys.SocketAddr.localhost(9000u16)
+    // Oversize payload fails EMSGSIZE without advancing count.
+    let over_err: i32 = try { let _ = b.push_connected(b"12345")?; 0i32 } catch { std.os.Errno { code } => code }
+    assert over_err == std.os.EMSGSIZE && b.len() == 0u64
+    let over_err2: i32 = try { let _ = b.push_to(dst, b"12345")?; 0i32 } catch { std.os.Errno { code } => code }
+    assert over_err2 == std.os.EMSGSIZE && b.len() == 0u64
+
+    // Stage two connected datagrams (including an empty 0-byte payload).
+    assert b.push_connected(b"ab")?
+    assert b.push_connected(b"")?
+    assert b.len() == 2u64
+    assert b.packet(0u64).eq(b"ab")
+    assert b.packet(1u64).eq(b"")
+    assert b.packet(2u64).eq(b"")
+    // Full batch returns false on matching push; mixing push_to fails EINVAL.
+    assert !(b.push_connected(b"z")?)
+    let mix_err: i32 = try { let _ = b.push_to(dst, b"z")?; 0i32 } catch { std.os.Errno { code } => code }
+    assert mix_err == std.os.EINVAL
+    // Peer lookup fails EINVAL outside RecvFrom.
+    let peer_err: i32 = try { let _ = b.peer(0u64)?; 0i32 } catch { std.os.Errno { code } => code }
+    assert peer_err == std.os.EINVAL
+
+    // After clear(), staging unconnected datagrams works and rejects push_connected with EINVAL.
+    b.clear()
+    assert b.len() == 0u64
+    assert b.push_to(dst, b"ok")?
+    let mix_err2: i32 = try { let _ = b.push_connected(b"no")?; 0i32 } catch { std.os.Errno { code } => code }
+    assert mix_err2 == std.os.EINVAL
+    assert b.len() == 1u64
+    assert b.packet(0u64).eq(b"ok")
+
+    // Pushing onto a batch holding unread received datagrams fails EINVAL instead of discarding them.
+    b.mode = UdpBatchMode.RecvFrom
+    let unread_err: i32 = try { let _ = b.push_connected(b"x")?; 0i32 } catch { std.os.Errno { code } => code }
+    assert unread_err == std.os.EINVAL && b.len() == 1u64
+    let unread_err2: i32 = try { let _ = b.push_to(dst, b"x")?; 0i32 } catch { std.os.Errno { code } => code }
+    assert unread_err2 == std.os.EINVAL && b.len() == 1u64
+    b.clear()
+    assert b.push_connected(b"x")?
+}
+
+test "UdpBatch compacts unsent tail on partial send for both connected and unconnected batches" {
+    let dst1: std.sys.SocketAddr = std.sys.SocketAddr.localhost(10001u16)
+    let dst2: std.sys.SocketAddr = std.sys.SocketAddr.localhost(10002u16)
+    let dst3: std.sys.SocketAddr = std.sys.SocketAddr.localhost(10003u16)
+    let dst4: std.sys.SocketAddr = std.sys.SocketAddr.localhost(10004u16)
+
+    // Unconnected partial-send compaction preserves payloads and destination addresses.
+    let u: std.os.UdpBatch = std.os.UdpBatch.new(6u64, 16u64)
+    assert u.push_to(dst1, b"p0")?
+    assert u.push_to(dst2, b"p11")?
+    assert u.push_to(dst3, b"p222")?
+    assert u.push_to(dst4, b"")?
+    udp_batch_compact_unsent(mut u, 2u64, 4u64, false)
+    assert u.len() == 2u64
+    assert u.packet(0u64).eq(b"p222")
+    assert u.packet(1u64).eq(b"")
+    assert std.os.sockaddr_decode(u.addrs[0u64].sa, u.addr_lens[0u64])? == dst3
+    assert std.os.sockaddr_decode(u.addrs[1u64].sa, u.addr_lens[1u64])? == dst4
+
+    // Connected partial-send compaction preserves remaining payloads in order.
+    let c: std.os.UdpBatch = std.os.UdpBatch.new(6u64, 16u64)
+    assert c.push_connected(b"a")?
+    assert c.push_connected(b"bb")?
+    assert c.push_connected(b"ccc")?
+    udp_batch_compact_unsent(mut c, 1u64, 3u64, true)
+    assert c.len() == 2u64
+    assert c.packet(0u64).eq(b"bb")
+    assert c.packet(1u64).eq(b"ccc")
+}
+
+test "UdpBatch prepare_send advances last_rx so subsequent prepare_recv restores all mutated slots" {
+    let b: std.os.UdpBatch = std.os.UdpBatch.new(8u64, 128u64)
+    let dst: std.sys.SocketAddr = std.sys.SocketAddr.localhost(12345u16)
+
+    // Simulate an empty unconnected recv (all 8 slots wired for unconnected recv, last_rx = 0).
+    let _ = udp_batch_prepare_recv(mut b, false)
+    assert b.last_rx == 0u64
+    for i: u64 in 0u64..8u64 {
+        assert b.iovs[i].len == 128u64
+        assert b.msgs[i].name != 0u64
+        assert b.msgs[i].namelen == 128u32
+    }
+
+    // Stage 4 short 2-byte connected sends: shrinks iov_len[0..4] to 2 and clears msg_name[0..4].
+    for _ in 0u64..4u64 {
+        assert b.push_connected(b"hi")?
+    }
+    let _ = udp_batch_prepare_send(mut b, 4u64, true)
+    assert b.last_rx == 4u64
+    for i: u64 in 0u64..4u64 {
+        assert b.iovs[i].len == 2u64
+        assert b.msgs[i].name == 0u64
+        assert b.msgs[i].namelen == 0u32
+    }
+
+    // Next unconnected prepare_recv MUST reset slots 0..4 back to slot_cap=128 and non-null 128B msg_name.
+    let _ = udp_batch_prepare_recv(mut b, false)
+    assert b.last_rx == 0u64
+    for i: u64 in 0u64..8u64 {
+        assert b.iovs[i].len == 128u64
+        assert b.msgs[i].name != 0u64
+        assert b.msgs[i].namelen == 128u32
+    }
+
+    // Repeat with unconnected send_to_all (sets iov_len=3 and namelen=16) -> unconnected recv.
+    b.clear()
+    for _ in 0u64..3u64 {
+        assert b.push_to(dst, b"abc")?
+    }
+    let _ = udp_batch_prepare_send(mut b, 3u64, false)
+    assert b.last_rx == 3u64
+    for i: u64 in 0u64..3u64 {
+        assert b.iovs[i].len == 3u64
+        assert b.msgs[i].namelen == std.sys.SOCKADDR_IN_LEN
+    }
+    let _ = udp_batch_prepare_recv(mut b, false)
+    for i: u64 in 0u64..8u64 {
+        assert b.iovs[i].len == 128u64
+        assert b.msgs[i].name != 0u64
+        assert b.msgs[i].namelen == 128u32
+    }
+}
+
+test "UdpBatch fails ENOSYS on non-Linux hosts and EBADF on invalid descriptors on Linux" {
+    provide { std.os.Libc } {
+        let b: std.os.UdpBatch = std.os.UdpBatch.new(4u64, 64u64)
+        let dummy: std.os.Fd = std.os.from_raw(-1i32)
+        defer { let _ = std.os.into_raw(move dummy); () }
+        let want: i32 = if std.os.linux() { std.os.EBADF } else { std.os.ENOSYS }
+
+        let e1: i32 = try { let _ = b.recv_connected(dummy)?; 0i32 } catch { std.os.Errno { code } => code }
+        let e2: i32 = try { let _ = b.recv_from(dummy)?; 0i32 } catch { std.os.Errno { code } => code }
+        assert b.push_connected(b"x")?
+        let e3: i32 = try { let _ = b.send_connected(dummy)?; 0i32 } catch { std.os.Errno { code } => code }
+        assert b.len() == 1u64
+        b.clear()
+        assert b.push_to(std.sys.SocketAddr.localhost(1u16), b"x")?
+        let e4: i32 = try { let _ = b.send_to_all(dummy)?; 0i32 } catch { std.os.Errno { code } => code }
+        assert b.len() == 1u64
+
+        assert e1 == want && e2 == want && e3 == want && e4 == want
+    }
+}
+
+priv fn wait_readable_ms(fd: std.os.Fd, ms: i32) needs { std.os.Libc } {
+    let pfd: std.os.PollBatch = std.os.poll_batch(fd.borrow().raw_fd(), std.os.POLLIN)
+    let _ = try { std.os.Libc.poll(mut pfd, std.ffi.CNfds.from_u64(1u64), ms)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+}
+
+test "UdpBatch sends and receives batches on Linux connected, unconnected, IPv6, truncated, error-retry, and reused paths" {
+    if !std.os.linux() { return }
+    provide { std.os.Libc } {
+        let srv: std.os.Fd = std.os.from_raw(std.os.socket_of(std.os.SOCK_DGRAM)?)
+        defer std.os.close_quiet(move srv)
+        let _: bool = try { std.os.set_option(srv, std.os.SOL_SOCKET, std.os.SO_RCVBUF, 262_144i32)?; true } catch { std.os.Errno { .. } => false }
+        std.os.bind(srv, std.sys.SocketAddr.localhost(0u16))?
+        std.os.set_nonblocking(srv)?
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(std.os.port_of(srv)?)
+
+        let cli: std.os.Fd = std.os.from_raw(std.os.socket_of(std.os.SOCK_DGRAM)?)
+        defer std.os.close_quiet(move cli)
+        let _: bool = try { std.os.set_option(cli, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 262_144i32)?; true } catch { std.os.Errno { .. } => false }
+        std.os.bind(cli, std.sys.SocketAddr.localhost(0u16))?
+        std.os.set_nonblocking(cli)?
+        let cli_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(std.os.port_of(cli)?)
+
+        let tx: std.os.UdpBatch = std.os.UdpBatch.new(64u64, 128u64)
+        let rx: std.os.UdpBatch = std.os.UdpBatch.new(64u64, 128u64)
+
+        // 1. Unconnected send_to_all + recv_from (including a 0-byte datagram and peer verification).
+        assert tx.push_to(srv_addr, b"")?
+        for i: u64 in 1u64..16u64 {
+            let pkt: [u8; 4] = [0x5au8, i.to_u8(), (i + 1u64).to_u8(), 0xa5u8]
+            assert tx.push_to(srv_addr, pkt)?
+        }
+        assert tx.len() == 16u64
+        // Wrong send verb or recv_* while datagrams are staged fails EINVAL without draining staged packets.
+        let bad_verb: i32 = try { let _ = tx.send_connected(cli)?; 0i32 } catch { std.os.Errno { code } => code }
+        assert bad_verb == std.os.EINVAL && tx.len() == 16u64
+        let bad_rx1: i32 = try { let _ = tx.recv_from(srv)?; 0i32 } catch { std.os.Errno { code } => code }
+        assert bad_rx1 == std.os.EINVAL && tx.len() == 16u64
+        let bad_rx2: i32 = try { let _ = tx.recv_connected(srv)?; 0i32 } catch { std.os.Errno { code } => code }
+        assert bad_rx2 == std.os.EINVAL && tx.len() == 16u64
+
+        assert tx.send_to_all(cli)? == 16u64
+        assert tx.len() == 0u64
+
+        let got1: u64 = 0u64
+        let saw_empty: bool = false
+        for _ in 0u64..32u64 {
+            let n: u64 = rx.recv_from(srv)?
+            for j: u64 in 0u64..n {
+                let p: [u8] = rx.packet(j)
+                if p.len() == 0u64 {
+                    saw_empty = true
+                } else {
+                    assert p.len() == 4u64 && p[0u64] == 0x5au8 && p[3u64] == 0xa5u8
+                }
+                assert !rx.was_truncated(j)
+                assert rx.peer(j)? == cli_addr
+                got1 += 1u64
+            }
+            if got1 >= 16u64 { break }
+            wait_readable_ms(srv, 20i32)
+        }
+        assert got1 == 16u64 && saw_empty
+        assert rx.recv_from(srv)? == 0u64
+
+        // 2. Truncation detection via MSG_TRUNC when incoming datagram exceeds slot_cap.
+        let small_rx: std.os.UdpBatch = std.os.UdpBatch.new(4u64, 8u64)
+        let over: [u8; 32] = [0x77u8; 32]
+        assert tx.push_to(srv_addr, over)?
+        assert tx.send_to_all(cli)? == 1u64
+        let got_trunc: u64 = 0u64
+        for _ in 0u64..32u64 {
+            let n: u64 = small_rx.recv_from(srv)?
+            if n > 0u64 {
+                assert n == 1u64
+                assert small_rx.packet(0u64).len() == 8u64
+                assert small_rx.was_truncated(0u64)
+                assert small_rx.peer(0u64)? == cli_addr
+                got_trunc = 1u64
+                break
+            }
+            wait_readable_ms(srv, 20i32)
+        }
+        assert got_trunc == 1u64
+
+        // 3. Connected send_connected + recv_connected (peer() must reject stale peers with EINVAL).
+        std.os.connect_fd(cli, srv_addr)?
+        std.os.connect_fd(srv, cli_addr)?
+        for i: u64 in 0u64..20u64 {
+            let pkt: [u8; 3] = [0x11u8, i.to_u8(), 0x22u8]
+            assert tx.push_connected(pkt)?
+        }
+        let bad_verb2: i32 = try { let _ = tx.send_to_all(cli)?; 0i32 } catch { std.os.Errno { code } => code }
+        assert bad_verb2 == std.os.EINVAL && tx.len() == 20u64
+        let bad_rx3: i32 = try { let _ = tx.recv_connected(srv)?; 0i32 } catch { std.os.Errno { code } => code }
+        assert bad_rx3 == std.os.EINVAL && tx.len() == 20u64
+        let bad_rx4: i32 = try { let _ = tx.recv_from(srv)?; 0i32 } catch { std.os.Errno { code } => code }
+        assert bad_rx4 == std.os.EINVAL && tx.len() == 20u64
+        assert tx.send_connected(cli)? == 20u64
+
+        let got2: u64 = 0u64
+        for _ in 0u64..32u64 {
+            let n: u64 = rx.recv_connected(srv)?
+            for j: u64 in 0u64..n {
+                let p: [u8] = rx.packet(j)
+                assert p.len() == 3u64 && p[0u64] == 0x11u8 && p[2u64] == 0x22u8
+                assert !rx.was_truncated(j)
+                let no_peer: i32 = try { let _ = rx.peer(j)?; 0i32 } catch { std.os.Errno { code } => code }
+                assert no_peer == std.os.EINVAL
+                got2 += 1u64
+            }
+            if got2 >= 20u64 { break }
+            wait_readable_ms(srv, 20i32)
+        }
+        assert got2 == 20u64
+        assert rx.recv_connected(srv)? == 0u64
+
+        // 4. Failed send_connected (e.g. pending ICMP ECONNREFUSED) preserves all staged datagrams for retry.
+        let dead_port: u16 = {
+            let dead_sock: std.os.Fd = std.os.from_raw(std.os.socket_of(std.os.SOCK_DGRAM)?)
+            defer std.os.close_quiet(move dead_sock)
+            std.os.bind(dead_sock, std.sys.SocketAddr.localhost(0u16))?
+            std.os.port_of(dead_sock)?
+        }
+        let dead_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(dead_port)
+
+        let err_cli: std.os.Fd = std.os.from_raw(std.os.socket_of(std.os.SOCK_DGRAM)?)
+        defer std.os.close_quiet(move err_cli)
+        std.os.set_nonblocking(err_cli)?
+        std.os.connect_fd(err_cli, dead_addr)?
+        let eb: std.os.UdpBatch = std.os.UdpBatch.new(8u64, 64u64)
+        assert eb.push_connected(b"probe")?
+        assert eb.send_connected(err_cli)? == 1u64
+        // Wait briefly for loopback ICMP port-unreachable to queue SO_ERROR on err_cli.
+        let epfd: std.os.PollBatch = std.os.poll_batch(err_cli.borrow().raw_fd(), std.os.POLLERR)
+        let _ = try { std.os.Libc.poll(mut epfd, std.ffi.CNfds.from_u64(1u64), 50i32)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+        for i: u64 in 0u64..8u64 {
+            let p: [u8; 4] = [0x72u8, 0x74u8, 0x79u8, i.to_u8()]
+            assert eb.push_connected(p)?
+        }
+        assert eb.len() == 8u64
+        let sent_dead: u64 = 0u64
+        let err_rc: i32 = try { sent_dead = eb.send_connected(err_cli)?; 0i32 } catch { std.os.Errno { code } => code }
+        if err_rc != 0i32 {
+            // Hard send error must leave all 8 staged datagrams intact.
+            assert err_rc == std.os.ECONNREFUSED
+            assert eb.len() == 8u64
+            // Retrying against the dead port sends at least 1 packet before loopback queues the
+            // next ICMP port-unreachable, exercising live kernel partial-send compaction too.
+            sent_dead = eb.send_connected(err_cli)?
+        }
+        assert sent_dead >= 1u64 && sent_dead <= 8u64
+        assert eb.len() == 8u64 - sent_dead
+        if eb.len() > 0u64 {
+            // Verify the compacted unsent tail matches original indices sent_dead..8 in order.
+            for j: u64 in 0u64..eb.len() {
+                let pkt: [u8] = eb.packet(j)
+                assert pkt.len() == 4u64 && pkt[0u64] == 0x72u8 && pkt[3u64] == (sent_dead + j).to_u8()
+            }
+            // Reconnect to a live receiver and flush the remaining compacted batch cleanly.
+            let live_rx: std.os.Fd = std.os.from_raw(std.os.socket_of(std.os.SOCK_DGRAM)?)
+            defer std.os.close_quiet(move live_rx)
+            std.os.bind(live_rx, std.sys.SocketAddr.localhost(0u16))?
+            std.os.set_nonblocking(live_rx)?
+            let live_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(std.os.port_of(live_rx)?)
+            std.os.connect_fd(err_cli, live_addr)?
+            let rem: u64 = eb.len()
+            // Clear any pending ICMP error from the prior dead-port packet before flushing to live_rx.
+            let retry_err: i32 = try { let _ = eb.send_connected(err_cli)?; 0i32 } catch { std.os.Errno { code } => code }
+            if retry_err != 0i32 {
+                assert retry_err == std.os.ECONNREFUSED && eb.len() == rem
+                assert eb.send_connected(err_cli)? == rem
+            }
+            assert eb.len() == 0u64
+            let got_rem: u64 = 0u64
+            for _ in 0u64..32u64 {
+                let n: u64 = rx.recv_from(live_rx)?
+                for j: u64 in 0u64..n {
+                    let pkt: [u8] = rx.packet(j)
+                    assert pkt.len() == 4u64 && pkt[0u64] == 0x72u8 && pkt[3u64] == (sent_dead + got_rem).to_u8()
+                    got_rem += 1u64
+                }
+                if got_rem >= rem { break }
+                wait_readable_ms(live_rx, 20i32)
+            }
+            assert got_rem == rem
+        }
+
+        // 5. Same-batch send-then-recv reuse regressions (send_connected -> recv_from and send_to_all -> recv_from).
+        let peer_a: std.os.Fd = std.os.from_raw(std.os.socket_of(std.os.SOCK_DGRAM)?)
+        defer std.os.close_quiet(move peer_a)
+        std.os.bind(peer_a, std.sys.SocketAddr.localhost(0u16))?
+        std.os.set_nonblocking(peer_a)?
+        let a_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(std.os.port_of(peer_a)?)
+
+        let peer_b: std.os.Fd = std.os.from_raw(std.os.socket_of(std.os.SOCK_DGRAM)?)
+        defer std.os.close_quiet(move peer_b)
+        std.os.bind(peer_b, std.sys.SocketAddr.localhost(0u16))?
+        std.os.set_nonblocking(peer_b)?
+        let b_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(std.os.port_of(peer_b)?)
+
+        let shared: std.os.UdpBatch = std.os.UdpBatch.new(16u64, 128u64)
+        let sender: std.os.UdpBatch = std.os.UdpBatch.new(16u64, 128u64)
+        let big: [u8; 64] = [0x42u8; 64]
+
+        // 5a. Empty recv_from -> short 2B send_connected -> 64B recv_from on the SAME batch.
+        assert shared.recv_from(peer_a)? == 0u64
+        for _ in 0u64..4u64 { assert shared.push_connected(b"hi")? }
+        assert shared.send_connected(cli)? == 4u64
+        let _ = rx.recv_connected(srv)?
+        for _ in 0u64..4u64 { assert sender.push_to(a_addr, big)? }
+        assert sender.send_to_all(peer_b)? == 4u64
+        let got_r1: u64 = 0u64
+        for _ in 0u64..32u64 {
+            let n: u64 = shared.recv_from(peer_a)?
+            for j: u64 in 0u64..n {
+                let p: [u8] = shared.packet(j)
+                assert p.len() == 64u64 && p[0u64] == 0x42u8 && p[63u64] == 0x42u8
+                assert !shared.was_truncated(j)
+                assert shared.peer(j)? == b_addr
+                got_r1 += 1u64
+            }
+            if got_r1 >= 4u64 { break }
+            wait_readable_ms(peer_a, 20i32)
+        }
+        assert got_r1 == 4u64
+
+        // 5b. Empty recv_from -> short 2B send_to_all -> 64B recv_from on the SAME batch.
+        assert shared.recv_from(peer_a)? == 0u64
+        for _ in 0u64..3u64 { assert shared.push_to(b_addr, b"xy")? }
+        assert shared.send_to_all(peer_a)? == 3u64
+        for _ in 0u64..3u64 { assert sender.push_to(a_addr, big)? }
+        assert sender.send_to_all(peer_b)? == 3u64
+        let got_r2: u64 = 0u64
+        for _ in 0u64..32u64 {
+            let n: u64 = shared.recv_from(peer_a)?
+            for j: u64 in 0u64..n {
+                let p: [u8] = shared.packet(j)
+                assert p.len() == 64u64 && p[0u64] == 0x42u8 && p[63u64] == 0x42u8
+                assert !shared.was_truncated(j)
+                assert shared.peer(j)? == b_addr
+                got_r2 += 1u64
+            }
+            if got_r2 >= 3u64 { break }
+            wait_readable_ms(peer_a, 20i32)
+        }
+        assert got_r2 == 3u64
+
+        // 6. IPv6 [::1] unconnected send_to_all + recv_from when IPv6 loopback is available.
+        let lo6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.from_octets([
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+        ])
+        let s6_raw: i32 = try { std.os.socket_of_v6(std.os.SOCK_DGRAM)? } catch { std.os.Errno { .. } => -1i32 }
+        if s6_raw >= 0i32 {
+            let s6: std.os.Fd = std.os.from_raw(s6_raw)
+            defer std.os.close_quiet(move s6)
+            let bound6: bool = try { std.os.bind(s6, std.sys.SocketAddr.v6(lo6, 0u16))?; true } catch { std.os.Errno { .. } => false }
+            if bound6 {
+                std.os.set_nonblocking(s6)?
+                let s6_addr: std.sys.SocketAddr = std.sys.SocketAddr.v6(lo6, std.os.port_of(s6)?)
+                let c6: std.os.Fd = std.os.from_raw(std.os.socket_of_v6(std.os.SOCK_DGRAM)?)
+                defer std.os.close_quiet(move c6)
+                std.os.bind(c6, std.sys.SocketAddr.v6(lo6, 0u16))?
+                std.os.set_nonblocking(c6)?
+                let c6_addr: std.sys.SocketAddr = std.sys.SocketAddr.v6(lo6, std.os.port_of(c6)?)
+
+                assert sender.push_to(s6_addr, b"v6-ok")?
+                assert sender.send_to_all(c6)? == 1u64
+                let got6: u64 = 0u64
+                for _ in 0u64..32u64 {
+                    let n: u64 = shared.recv_from(s6)?
+                    if n > 0u64 {
+                        assert n == 1u64
+                        assert shared.packet(0u64).eq(b"v6-ok")
+                        assert shared.peer(0u64)? == c6_addr
+                        got6 = 1u64
+                        break
+                    }
+                    wait_readable_ms(s6, 20i32)
+                }
+                assert got6 == 1u64
+            }
+        }
+    }
+}
