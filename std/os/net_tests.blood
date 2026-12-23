@@ -1100,3 +1100,78 @@ test "peer_addr rejects non-IPv4 sockets while recv_from_slice decodes IPv6" {
         }
     }
 }
+
+test "UdpBatch sends and receives batches on connected and unconnected loopback UDP sockets" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.os.Libc } {
+        let srv: std.os.Fd = std.os.from_raw(std.os.socket_of(std.os.SOCK_DGRAM)?)
+        defer std.os.close_quiet(move srv)
+        let _ = try { std.os.set_option(srv, std.os.SOL_SOCKET, std.os.SO_RCVBUF, 262_144i32)?; () } catch { std.os.Errno { .. } => () }
+        std.os.bind(srv, std.sys.SocketAddr.localhost(0u16))?
+        std.os.set_nonblocking(srv)?
+        let srv_port: u16 = std.os.port_of(srv)?
+
+        let cli: std.os.Fd = std.os.from_raw(std.os.socket_of(std.os.SOCK_DGRAM)?)
+        defer std.os.close_quiet(move cli)
+        let _ = try { std.os.set_option(cli, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 262_144i32)?; () } catch { std.os.Errno { .. } => () }
+        std.os.bind(cli, std.sys.SocketAddr.localhost(0u16))?
+        std.os.set_nonblocking(cli)?
+        let cli_port: u16 = std.os.port_of(cli)?
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(srv_port)
+        let cli_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(cli_port)
+
+        // Unconnected send_to_all + unconnected recv (decodes peer address per datagram).
+        let tx: std.os.UdpBatch = std.os.UdpBatch.new(64u64, 128u64)
+        let rx: std.os.UdpBatch = std.os.UdpBatch.new(64u64, 128u64)
+        for i: u64 in 0u64..16u64 {
+            let pkt: [u8; 4] = [0x5au8, i.to_u8(), (i + 1u64).to_u8(), 0xa5u8]
+            assert tx.push_to(srv_addr, pkt)
+        }
+        assert tx.len() == 16u64
+        let sent1: u64 = tx.send_to_all(cli)?
+        assert sent1 == 16u64 && tx.len() == 0u64
+
+        let got1: u64 = 0u64
+        for _ in 0u64..32u64 {
+            let n: u64 = rx.recv(srv, false)?
+            for j: u64 in 0u64..n {
+                let p: [u8] = rx.packet(j)
+                assert p.len == 4u64 && p[0u64] == 0x5au8 && p[3u64] == 0xa5u8
+                let who: std.sys.SocketAddr = rx.peer(j)?
+                assert who == cli_addr
+                got1 += 1u64
+            }
+            if got1 >= 16u64 { break }
+            let pfd: std.os.PollBatch = std.os.poll_batch(srv.borrow().raw_fd(), std.os.POLLIN)
+            let _ = try { std.os.Libc.poll(mut pfd, std.ffi.CNfds.from_u64(1u64), 20i32)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+        }
+        assert got1 == 16u64
+
+        // Empty non-blocking recv returns 0 cleanly without raising EAGAIN.
+        assert rx.recv(srv, false)? == 0u64
+
+        // Connected send_connected + connected recv (zero peer-addr copy path).
+        std.os.connect_fd(cli, srv_addr)?
+        std.os.connect_fd(srv, cli_addr)?
+        for i: u64 in 0u64..20u64 {
+            let pkt: [u8; 3] = [0x11u8, i.to_u8(), 0x22u8]
+            assert tx.push_connected(pkt)
+        }
+        let sent2: u64 = tx.send_connected(cli)?
+        assert sent2 == 20u64
+        let got2: u64 = 0u64
+        for _ in 0u64..32u64 {
+            let n: u64 = rx.recv(srv, true)?
+            for j: u64 in 0u64..n {
+                let p: [u8] = rx.packet(j)
+                assert p.len == 3u64 && p[0u64] == 0x11u8 && p[2u64] == 0x22u8
+                got2 += 1u64
+            }
+            if got2 >= 20u64 { break }
+            let pfd: std.os.PollBatch = std.os.poll_batch(srv.borrow().raw_fd(), std.os.POLLIN)
+            let _ = try { std.os.Libc.poll(mut pfd, std.ffi.CNfds.from_u64(1u64), 20i32)?; 0i32 } catch { std.os.Errno { .. } => 0i32 }
+        }
+        assert got2 == 20u64
+        assert rx.recv(srv, true)? == 0u64
+    }
+}
